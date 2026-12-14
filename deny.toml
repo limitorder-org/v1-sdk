@@ -1,0 +1,43 @@
+# cargo-deny: licences, security advisories, banned crates and dependency sources (CONTRIBUTING.md R29).
+# scripts/check.sh runs `cargo deny --locked check`.
+
+[graph]
+all-features = true
+
+[advisories]
+yanked = "deny"
+ignore = []
+
+[licenses]
+allow = [
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "CC0-1.0",
+  "ISC",
+  "MIT",
+  "Unicode-3.0",
+  "Zlib",
+]
+confidence-threshold = 0.93
+# Mozilla's root certificates as data (CDLA-Permissive-2.0), which reqwest's rustls-platform-verifier carries for the
+# platforms without a system verifier: the one crate allowed that licence.
+exceptions = [{ crate = "webpki-root-certs", allow = ["CDLA-Permissive-2.0"] }]
+# The list is the licences this workspace accepts, not the ones it happens to use today.
+unused-allowed-license = "allow"
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+deny = [
+  { crate = "openssl", reason = "rustls only; no system OpenSSL" },
+  { crate = "openssl-sys", reason = "rustls only; no system OpenSSL" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

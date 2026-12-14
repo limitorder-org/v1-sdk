@@ -1,0 +1,32 @@
+name: Check
+
+permissions: {}
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  check:
+    name: scripts/check.sh
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+
+      # The Rust toolchain comes from rust-toolchain.toml: rustup installs it on the first cargo call.
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        with:
+          tool: cargo-nextest@0.9.152,cargo-deny@0.22.1
+
+      # anvil, for the tests that need a chain (scripts/check.sh sets OLOBOOK_REQUIRE_ANVIL=1).
+      - uses: foundry-rs/foundry-toolchain@dba66c27052e63476d886f22216e119ba7e615bf # v1.9.2
+        with:
+          version: v1.8.5
+
+      - name: Gate
+        run: scripts/check.sh

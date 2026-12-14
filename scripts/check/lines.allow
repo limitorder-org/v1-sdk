@@ -1,0 +1,2 @@
+# Rust files exempt from R7's 800-line limit: generated code and fixtures that must stay whole. One path a line,
+# relative to the repository root; each with the reason on the comment line above it.

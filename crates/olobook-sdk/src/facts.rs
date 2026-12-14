@@ -1,0 +1,265 @@
+//! The facts the checks before signing read for themselves (TRANSACTIONS 5: a thin SDK needs an RPC provider, and does
+//! not sign without it): the market's K and current tag (`configOf`), its tokens' addresses
+//! (`tokenAddr`), the user's clone (its code the configured factory's clone of `implementation()`, its `owner()`), an
+//! amend's order side (`orderOf`, or the side bit of `batchOf`), a ladder slot's live sub-orders (`batchOf`), an older
+//! version's tag proved by the book's storage under it (`orderWord`, `batchOf`), and the SDK's
+//! clock. A fact the node does not give is none, and the checks then refuse.
+
+use alloy_primitives::{Address, U256};
+use olobook_core::protocol::batch_word::MainWord;
+use olobook_core::protocol::calls::{Call, Target, decode_call};
+use olobook_core::protocol::config_word::ConfigWord;
+use olobook_core::protocol::intent::{Action, Intent, OrderRef};
+use olobook_core::protocol::params::{Tag, config_of};
+use olobook_core::protocol::verify::{
+    CloneFacts, Facts, MarketFacts, Probe, UnsignedTx, tag_claim,
+};
+
+use crate::error::SdkError;
+use crate::rpc::{BlockRef, Rpc, clone_code};
+
+/// The SDK's configuration of a chain (TRANSACTIONS 5, "the SDK's own configuration").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChainConfig {
+    /// The chain.
+    pub chain_id: u64,
+    /// The book.
+    pub book: Address,
+    /// The router.
+    pub router: Address,
+    /// The Broker factory.
+    pub broker_factory: Option<Address>,
+    /// WETH's registry id, when the router has one.
+    pub weth: Option<olobook_core::protocol::ids::TokenId>,
+}
+
+/// The facts of an intent and its build's transactions, read at `block` on the SDK's own node; `now` the SDK's clock.
+/// The transactions are read only for where an older version's storage is (`tag_claim`): what proves a tag is the
+/// book's own storage under it, never the response.
+pub async fn read(
+    rpc: &Rpc,
+    config: &ChainConfig,
+    intent: &Intent,
+    txs: &[UnsignedTx],
+    block: BlockRef,
+    now: u64,
+) -> Result<Facts, SdkError> {
+    if rpc.chain_id().await? != config.chain_id {
+        return Err(SdkError::MissingFact("the node is on another chain"));
+    }
+    // A deposit or a withdrawal names no market: its checks read no market fact.
+    let market = match intent.action {
+        Action::Deposit { .. } | Action::Withdraw { .. } => no_market(intent),
+        Action::Order { .. }
+        | Action::Amend { .. }
+        | Action::Cancel { .. }
+        | Action::Claim { .. }
+        | Action::Ladder { .. } => market_facts(rpc, config, intent, block).await?,
+    };
+    let clone = match intent.via {
+        Some(via) => Some(clone_facts(rpc, config, via, block).await?),
+        None => None,
+    };
+    let maker = intent.via.unwrap_or(intent.from);
+    let older = match main_call(config, intent, txs).and_then(|call| tag_claim(&call, maker)) {
+        Some((tag, probe)) if tag.version != market.current.version && !tag.is_none() => {
+            proved(rpc, config.book, &market, (tag, probe), block).await?
+        }
+        Some(_) | None => None,
+    };
+    let current_c =
+        config_of(market.k, market.current).map_err(|_| SdkError::MissingFact("tag"))?;
+    let order_side = match intent.action {
+        Action::Amend { order, .. } => {
+            side_of(
+                rpc,
+                config.book,
+                (current_c, market.current),
+                maker,
+                order,
+                block,
+            )
+            .await?
+        }
+        Action::Order { .. }
+        | Action::Cancel { .. }
+        | Action::Claim { .. }
+        | Action::Ladder { .. }
+        | Action::Deposit { .. }
+        | Action::Withdraw { .. } => None,
+    };
+    let live_mask = match intent.action {
+        Action::Ladder { slot, .. } => {
+            let (word, _) = rpc
+                .batch_of(config.book, current_c, maker, slot.0, block)
+                .await?;
+            let main = MainWord::decode(word, "batchOf")
+                .map_err(|_| SdkError::MissingFact("a slot's word"))?;
+            Some((0u8..4).zip(main.subs).fold(0u8, |m, (i, sub)| {
+                if sub.open_units == 0 {
+                    m
+                } else {
+                    m | 1u8.checked_shl(u32::from(i)).unwrap_or(0)
+                }
+            }))
+        }
+        Action::Order { .. }
+        | Action::Amend { .. }
+        | Action::Cancel { .. }
+        | Action::Claim { .. }
+        | Action::Deposit { .. }
+        | Action::Withdraw { .. } => None,
+    };
+    Ok(Facts {
+        chain_id: config.chain_id,
+        book: config.book,
+        router: config.router,
+        weth: config.weth,
+        market,
+        clone,
+        order_side,
+        live_mask,
+        older,
+        now,
+    })
+}
+
+/// No market's facts, for an intent that names none: every field zero.
+fn no_market(intent: &Intent) -> MarketFacts {
+    MarketFacts {
+        id: intent.market,
+        k: U256::ZERO,
+        base: olobook_core::protocol::ids::TokenId(0),
+        quote: olobook_core::protocol::ids::TokenId(0),
+        base_address: Address::ZERO,
+        quote_address: Address::ZERO,
+        current: Tag::default(),
+    }
+}
+
+/// The market as `configOf` and `tokenAddr` give it.
+async fn market_facts(
+    rpc: &Rpc,
+    config: &ChainConfig,
+    intent: &Intent,
+    block: BlockRef,
+) -> Result<MarketFacts, SdkError> {
+    let c = rpc.config_of(config.book, intent.market.0, block).await?;
+    if c.is_zero() {
+        return Err(SdkError::MissingFact("no such market"));
+    }
+    let word = ConfigWord::decode(c);
+    Ok(MarketFacts {
+        id: intent.market,
+        k: word.key(),
+        base: word.base_id,
+        quote: word.quote_id,
+        base_address: rpc.token_addr(config.book, word.base_id.0, block).await?,
+        quote_address: rpc.token_addr(config.book, word.quote_id.0, block).await?,
+        current: Tag::of_config(c),
+    })
+}
+
+/// The main of a response decoded for its target: the configured book or router, or the intent's clone.
+fn main_call(config: &ChainConfig, intent: &Intent, txs: &[UnsignedTx]) -> Option<Call> {
+    let main = txs.last()?;
+    let target = if main.to == config.book {
+        Target::Book
+    } else if main.to == config.router {
+        Target::Router
+    } else if Some(main.to) == intent.via {
+        Target::Broker
+    } else {
+        return None;
+    };
+    decode_call(target, &main.data).ok()
+}
+
+/// An older version's tag, proved when the book's storage under its C reads non-zero at the probe (v1-core `OloSlots`:
+/// a position and a slot are keyed by the whole C), else none.
+async fn proved(
+    rpc: &Rpc,
+    book: Address,
+    market: &MarketFacts,
+    claim: (Tag, Probe),
+    block: BlockRef,
+) -> Result<Option<Tag>, SdkError> {
+    let (tag, probe) = claim;
+    let Ok(c) = config_of(market.k, tag) else {
+        return Ok(None);
+    };
+    let word = match probe {
+        Probe::Pool(pos) => rpc.order_word(book, c, pos.0, block).await?,
+        Probe::Batch { maker, slot } => rpc.batch_of(book, c, maker, slot.0, block).await?.0,
+    };
+    Ok((!word.is_zero()).then_some(tag))
+}
+
+/// An amend's order side as the book holds it in the current version: `orderOf`'s isBid for a live pool order of the
+/// maker, the side bit of `batchOf` for a live sub-order; none for an older version's order or a dead one.
+async fn side_of(
+    rpc: &Rpc,
+    book: Address,
+    current: (U256, Tag),
+    maker: Address,
+    order: OrderRef,
+    block: BlockRef,
+) -> Result<Option<bool>, SdkError> {
+    let (c, tag) = current;
+    match order {
+        OrderRef::Pool { version, pos } => {
+            if version != tag.version {
+                return Ok(None);
+            }
+            let (_, open, filled, is_bid, owner) = rpc.order_of(book, c, pos.0, block).await?;
+            let live = !open.is_zero() || !filled.is_zero();
+            Ok((live && owner == maker).then_some(is_bid))
+        }
+        OrderRef::Batch {
+            version,
+            slot,
+            index,
+        } => {
+            if version != tag.version {
+                return Ok(None);
+            }
+            let (word, _) = rpc.batch_of(book, c, maker, slot.0, block).await?;
+            let main = MainWord::decode(word, "batchOf")
+                .map_err(|_| SdkError::MissingFact("a slot's word"))?;
+            let at = usize::from(index);
+            let live = main.subs.get(at).is_some_and(|sub| !sub.is_empty());
+            Ok(main.sides.get(at).copied().filter(|_| live))
+        }
+    }
+}
+
+async fn clone_facts(
+    rpc: &Rpc,
+    config: &ChainConfig,
+    via: Address,
+    block: BlockRef,
+) -> Result<CloneFacts, SdkError> {
+    let factory = config
+        .broker_factory
+        .ok_or(SdkError::MissingFact("no broker factory configured"))?;
+    let implementation = rpc.implementation(factory, block).await?;
+    let owner = rpc.owner(via, block).await?;
+    let code = rpc.code(via, block).await?;
+    Ok(CloneFacts {
+        address: via,
+        factory_clone: code == clone_code(implementation, owner),
+        owner,
+    })
+}
+
+/// The allowance an approval would set, read for the need (TRANSACTIONS 4).
+pub async fn allowance(
+    rpc: &Rpc,
+    token: Address,
+    owner: Address,
+    spender: Address,
+) -> Result<U256, SdkError> {
+    Ok(rpc
+        .allowance(token, owner, spender, BlockRef::Latest)
+        .await?)
+}
