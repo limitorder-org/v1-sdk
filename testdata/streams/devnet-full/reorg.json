@@ -1,0 +1,8 @@
+{
+  "forkParent": 586,
+  "block": 587,
+  "orphanHash": "0x9f2e1bfc17618cfcb7cfd7bddbe20b9243cf150090d0e8415a9aa339c26da6a3",
+  "canonicalHash": "0x4d102ffb4ee3f49792be353c4e0882c5b50cc50db48d6b26344c4264d74c5e96",
+  "orphan": "orphan.jsonl: block X as first mined (a place at position 20 and a take of it)",
+  "canonical": "blocks.jsonl: block X' that anvil_reorg put in its place (a place at another tick)"
+}
