@@ -1,0 +1,380 @@
+//! A wallet's orders and trades as the backend writes them (BACKEND_API 4.3): `openOrders`, `allOrders` and `order`'s
+//! orders, in Binance's fields where they exist, each with its maker, its flip state and its Flip to Make pair, and
+//! `myTrades`' two rows, a fill of the wallet's order and a take of its own.
+
+use alloy_primitives::{Address, B256, U256};
+use olobook_core::protocol::ids::{MarketId, Pos, Slot, Tick, VersionNo};
+use olobook_core::protocol::intent::Side;
+use serde_json::Value;
+
+use super::{amount_or_null, later_field, owned, small, small_or_null};
+use crate::wire::{self, WireError};
+
+/// An order's kind (BACKEND_API 4.3 `kind`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OrderKind {
+    /// `pool`: a pool order, by its position.
+    Pool,
+    /// `batch`: a batch sub-order, by its slot and index.
+    Batch,
+    /// A value this version does not know, as sent (1.1: `v1` only grows).
+    Other(String),
+}
+
+impl OrderKind {
+    fn read(v: &Value) -> Result<Self, WireError> {
+        Ok(match wire::text(v, "kind")? {
+            "pool" => Self::Pool,
+            "batch" => Self::Batch,
+            other => Self::Other(other.to_owned()),
+        })
+    }
+}
+
+/// An order's status (BACKEND_API 4.3 `status`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OrderStatus {
+    /// `NEW`: open, nothing filled.
+    New,
+    /// `PARTIALLY_FILLED`.
+    PartiallyFilled,
+    /// `FILLED`: filled, claimed or settled.
+    Filled,
+    /// `CANCELED`.
+    Canceled,
+    /// A value this version does not know, as sent (1.1).
+    Other(String),
+}
+
+impl OrderStatus {
+    fn read(v: &Value) -> Result<Self, WireError> {
+        Ok(match wire::text(v, "status")? {
+            "NEW" => Self::New,
+            "PARTIALLY_FILLED" => Self::PartiallyFilled,
+            "FILLED" => Self::Filled,
+            "CANCELED" => Self::Canceled,
+            other => Self::Other(other.to_owned()),
+        })
+    }
+}
+
+/// `BUY` (a bid) or `SELL` (an ask), of the field `name`.
+pub(super) fn side(v: &Value, name: &str) -> Result<Side, WireError> {
+    match wire::text(v, name)? {
+        "BUY" => Ok(Side::Buy),
+        "SELL" => Ok(Side::Sell),
+        _ => Err(WireError {
+            field: name.to_owned(),
+            problem: "not BUY or SELL",
+        }),
+    }
+}
+
+/// A wallet's order (BACKEND_API 4.3): its type and time in force are always `LIMIT` and `GTC`, a resting order's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Order {
+    /// A pool order's id, `pos | tag << 206` (OLO_INDEXING 1.4); none for a sub-order.
+    pub order_id: Option<U256>,
+    /// Its market.
+    pub market_id: MarketId,
+    /// Its version.
+    pub version: VersionNo,
+    /// Pool or batch.
+    pub kind: OrderKind,
+    /// A pool order's position.
+    pub pos: Option<Pos>,
+    /// A sub-order's slot.
+    pub slot: Option<Slot>,
+    /// A sub-order's index in its slot.
+    pub index: Option<u8>,
+    /// Buy for a bid, sell for an ask.
+    pub side: Side,
+    /// Its tick's price (1.2).
+    pub price: Option<String>,
+    /// Its current tick.
+    pub tick: Tick,
+    /// Its filled total plus the amount it holds open, base wei: now while it is open, just before it closed once
+    /// closed, so `orig_qty − executed_qty` is what still rests, after a modify too, as Binance's amend sets `origQty`.
+    /// None for a closed order that closed before the indexing service's history begins or in a month of history it
+    /// has dropped: the open amount then is not known (IS API 3.1 `closed.open`).
+    pub orig_qty: Option<U256>,
+    /// Its filled total, base wei.
+    pub executed_qty: U256,
+    /// Its status.
+    pub status: OrderStatus,
+    /// The base filled and not claimed yet.
+    pub claimable: U256,
+    /// Its creation's block time, unix milliseconds.
+    pub time: u64,
+    /// Its close's, or its creation's while it is open.
+    pub update_time: u64,
+    /// Its creation's transaction.
+    pub tx: B256,
+    /// The account holding it, the wallet or one of its Broker clones (IS API 3.1); none from a backend that predates
+    /// it (1.1).
+    pub maker: Option<Address>,
+    /// A flip of its pair would claim its fill now (IS ALGORITHMS 7.3); false for an order that is no Flip to Make
+    /// leg, none from a backend that predates it (1.1).
+    pub flip_pending: Option<bool>,
+    /// Its live Flip to Make pair, `"<clone>:<pairId>"` (IS API 3.1 `pair`); none for any other order, and from a
+    /// backend that predates it (1.1).
+    pub order_list_id: Option<String>,
+}
+
+impl Order {
+    /// An order.
+    pub fn read(v: &Value) -> Result<Self, WireError> {
+        Ok(Self {
+            order_id: amount_or_null(v, "orderId")?,
+            market_id: MarketId(small(v, "marketId")?),
+            version: VersionNo(small(v, "version")?),
+            kind: OrderKind::read(v)?,
+            pos: small_or_null(v, "pos")?.map(Pos),
+            slot: small_or_null(v, "slot")?.map(Slot),
+            index: small_or_null(v, "index")?,
+            side: side(v, "side")?,
+            price: wire::text_or_null(v, "price")?,
+            tick: Tick(small(v, "tick")?),
+            orig_qty: amount_or_null(v, "origQty")?,
+            executed_qty: wire::amount(v, "executedQty")?,
+            status: OrderStatus::read(v)?,
+            claimable: wire::amount(v, "claimable")?,
+            time: wire::number(v, "time")?,
+            update_time: wire::number(v, "updateTime")?,
+            tx: wire::hash(v, "tx")?,
+            maker: later_field(v, "maker", wire::address)?,
+            flip_pending: later_field(v, "flipPending", wire::flag)?,
+            order_list_id: later_field(v, "orderListId", owned)?,
+        })
+    }
+}
+
+/// A page of a wallet's orders (BACKEND_API 4.3, `openOrders` and `allOrders`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Orders {
+    /// The block the indexing service was read at.
+    pub as_of_block: u64,
+    /// The orders: open ones newest first, closed ones newest closed first.
+    pub orders: Vec<Order>,
+    /// The next page's `before`, none on the last page.
+    pub next: Option<String>,
+}
+
+impl Orders {
+    /// The body of `openOrders` or `allOrders`.
+    pub fn read(v: &Value) -> Result<Self, WireError> {
+        Ok(Self {
+            as_of_block: wire::number(v, "asOfBlock")?,
+            orders: wire::list(v, "orders")?
+                .iter()
+                .map(Order::read)
+                .collect::<Result<_, _>>()?,
+            next: wire::text_or_null(v, "next")?,
+        })
+    }
+}
+
+/// Which page of a wallet's orders or trades (BACKEND_API 4.3): of one market or of all, after a page's `next`, at most
+/// `limit` (1 to 1,000; the backend's 100 when none).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OrderPage {
+    /// The market, or every market.
+    pub market: Option<MarketId>,
+    /// `before`: the previous page's `next`.
+    pub before: Option<String>,
+    /// `limit`.
+    pub limit: Option<u32>,
+}
+
+/// The order `GET order` looks for (BACKEND_API 4.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OrderLookup {
+    /// A pool order by its id.
+    Pool {
+        /// `orderId`, `pos | tag << 206` (OLO_INDEXING 1.4).
+        order_id: U256,
+    },
+    /// A batch sub-order by its slot and index.
+    Batch {
+        /// `slot`.
+        slot: Slot,
+        /// `index`.
+        index: u8,
+    },
+}
+
+/// Where the filled order of a [`MakerFill`] is (BACKEND_API 4.3 `order`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FilledOrder {
+    /// Pool or batch.
+    pub kind: OrderKind,
+    /// A pool order's position.
+    pub pos: Option<Pos>,
+    /// A sub-order's slot.
+    pub slot: Option<Slot>,
+    /// A sub-order's index.
+    pub index: Option<u8>,
+}
+
+impl FilledOrder {
+    /// `{ kind, pos, slot, index }`.
+    pub fn read(v: &Value) -> Result<Self, WireError> {
+        Ok(Self {
+            kind: OrderKind::read(v)?,
+            pos: small_or_null(v, "pos")?.map(Pos),
+            slot: small_or_null(v, "slot")?.map(Slot),
+            index: small_or_null(v, "index")?,
+        })
+    }
+}
+
+/// A fill of one of the wallet's orders (BACKEND_API 4.3, `myTrades` with `isMaker` true).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MakerFill {
+    /// `<block>.<logIndex>.<subIndex>`.
+    pub id: String,
+    /// The order is a bid.
+    pub is_buyer: bool,
+    /// Its market.
+    pub market_id: MarketId,
+    /// The order's tick's price (1.2).
+    pub price: Option<String>,
+    /// The order's tick.
+    pub tick: Tick,
+    /// The base filled, in wei.
+    pub base: U256,
+    /// Its quote, in wei.
+    pub quote: U256,
+    /// The maker's rebate, in wei.
+    pub rebate: U256,
+    /// Its block's time, unix milliseconds.
+    pub time: u64,
+    /// Its transaction.
+    pub tx: B256,
+    /// The order filled.
+    pub order: FilledOrder,
+    /// The market's version the fill took (IS API 6.3); none from a backend that predates it (1.1).
+    pub version: Option<VersionNo>,
+}
+
+/// A take of the wallet's own (BACKEND_API 4.3, `myTrades` with `isMaker` false): a market order, or one of a swap's
+/// takes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnTake {
+    /// `<block>.<logIndex>`.
+    pub id: String,
+    /// The wallet bought base.
+    pub is_buyer: bool,
+    /// Its market.
+    pub market_id: MarketId,
+    /// Its quote / base before the fee (1.2).
+    pub average_price: Option<String>,
+    /// The first order's price.
+    pub first_price: Option<String>,
+    /// Its tick.
+    pub first_tick: Tick,
+    /// The last order's price.
+    pub last_price: Option<String>,
+    /// Its tick.
+    pub last_tick: Tick,
+    /// The base, in wei.
+    pub base: U256,
+    /// The quote before the fee, in wei.
+    pub quote: U256,
+    /// The fee, in wei.
+    pub fee: U256,
+    /// Its block's time, unix milliseconds.
+    pub time: u64,
+    /// Its transaction.
+    pub tx: B256,
+    /// The market's version the take filled (IS API 6.3); none from a backend that predates it (1.1).
+    pub version: Option<VersionNo>,
+}
+
+/// A row of `myTrades` (BACKEND_API 4.3).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MyTrade {
+    /// A fill of the wallet's order.
+    Fill(MakerFill),
+    /// A take of its own.
+    Take(OwnTake),
+}
+
+impl MakerFill {
+    /// A fill of the wallet's order, `myTrades`' row with `isMaker` true.
+    pub fn read(v: &Value) -> Result<Self, WireError> {
+        Ok(Self {
+            id: wire::text(v, "id")?.to_owned(),
+            is_buyer: wire::flag(v, "isBuyer")?,
+            market_id: MarketId(small(v, "marketId")?),
+            price: wire::text_or_null(v, "price")?,
+            tick: Tick(small(v, "tick")?),
+            base: wire::amount(v, "base")?,
+            quote: wire::amount(v, "quote")?,
+            rebate: wire::amount(v, "rebate")?,
+            time: wire::number(v, "time")?,
+            tx: wire::hash(v, "tx")?,
+            order: FilledOrder::read(wire::field(v, "order")?)?,
+            version: later_field(v, "version", small)?.map(VersionNo),
+        })
+    }
+}
+
+impl OwnTake {
+    /// A take of the wallet's own, `myTrades`' row with `isMaker` false, as a history row's takes are written too
+    /// (BACKEND_API 4.4).
+    pub fn read(v: &Value) -> Result<Self, WireError> {
+        Ok(Self {
+            id: wire::text(v, "id")?.to_owned(),
+            is_buyer: wire::flag(v, "isBuyer")?,
+            market_id: MarketId(small(v, "marketId")?),
+            average_price: wire::text_or_null(v, "averagePrice")?,
+            first_price: wire::text_or_null(v, "firstPrice")?,
+            first_tick: Tick(small(v, "firstTick")?),
+            last_price: wire::text_or_null(v, "lastPrice")?,
+            last_tick: Tick(small(v, "lastTick")?),
+            base: wire::amount(v, "base")?,
+            quote: wire::amount(v, "quote")?,
+            fee: wire::amount(v, "fee")?,
+            time: wire::number(v, "time")?,
+            tx: wire::hash(v, "tx")?,
+            version: later_field(v, "version", small)?.map(VersionNo),
+        })
+    }
+}
+
+impl MyTrade {
+    /// A row, by its `isMaker`.
+    pub fn read(v: &Value) -> Result<Self, WireError> {
+        if wire::flag(v, "isMaker")? {
+            MakerFill::read(v).map(Self::Fill)
+        } else {
+            OwnTake::read(v).map(Self::Take)
+        }
+    }
+}
+
+/// A page of a wallet's trades (BACKEND_API 4.3, `myTrades`), newest first.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MyTrades {
+    /// The block the indexing service was read at.
+    pub as_of_block: u64,
+    /// The trades.
+    pub trades: Vec<MyTrade>,
+    /// The next page's `before`, none on the last page.
+    pub next: Option<String>,
+}
+
+impl MyTrades {
+    /// The body of `myTrades`.
+    pub fn read(v: &Value) -> Result<Self, WireError> {
+        Ok(Self {
+            as_of_block: wire::number(v, "asOfBlock")?,
+            trades: wire::list(v, "trades")?
+                .iter()
+                .map(MyTrade::read)
+                .collect::<Result<_, _>>()?,
+            next: wire::text_or_null(v, "next")?,
+        })
+    }
+}
