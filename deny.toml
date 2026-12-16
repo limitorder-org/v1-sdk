@@ -1,0 +1,59 @@
+# cargo-deny: licences, security advisories, banned crates and dependency sources (CONTRIBUTING.md R29).
+# scripts/check.sh runs `cargo deny --locked check`.
+
+[graph]
+all-features = true
+
+[advisories]
+yanked = "deny"
+# An ignore below that no longer matches anything fails the check, so it is removed then.
+unused-ignored-advisory = "deny"
+# The one advisory ignored: crypto-bigint 0.5's, which comes with k256 0.13 through alloy's signer crates alone. `allow`
+# holds it to crypto-bigint's one dependent there, elliptic-curve 0.13 (a crypto-bigint any other crate brings still
+# fails), and `expiry` to a date, after which it fails again until it is looked at.
+ignore = [
+  { id = "RUSTSEC-2026-0387", allow = ["elliptic-curve:^0.13"], expiry = "2027-06-30", reason = "crypto-bigint 0.5 comes with k256 0.13, which alloy's signer crates use: the optional alloy feature, and the aws_kms example and tests. The SDK's own key signs with the secp256k1 crate. Remove once alloy moves to k256 0.14: https://github.com/alloy-rs/alloy/issues/4445." },
+]
+
+[licenses]
+allow = [
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "CC0-1.0",
+  "ISC",
+  "MIT",
+  "Unicode-3.0",
+  "Zlib",
+]
+confidence-threshold = 0.93
+# Mozilla's root certificates as data (CDLA-Permissive-2.0), which reqwest's rustls-platform-verifier carries for the
+# platforms without a system verifier: the one crate allowed that licence.
+exceptions = [{ crate = "webpki-root-certs", allow = ["CDLA-Permissive-2.0"] }]
+# The list is the licences this workspace accepts, not the ones it happens to use today.
+unused-allowed-license = "allow"
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+deny = [
+  # alloy-signer-local's keystore feature stays off.
+  { crate = "eth-keystore", reason = "alloy-signer-local's keystore feature stays off" },
+  # Only alloy's crates use k256 0.13 directly; the SDK's own key signs with the secp256k1 crate.
+  { crate = "k256:^0.13", reason = "only alloy's crates use k256 0.13", wrappers = [
+    "alloy-primitives",
+    "alloy-signer",
+    "alloy-signer-aws",
+    "alloy-signer-local",
+  ] },
+  { crate = "openssl", reason = "rustls only; no system OpenSSL" },
+  { crate = "openssl-sys", reason = "rustls only; no system OpenSSL" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

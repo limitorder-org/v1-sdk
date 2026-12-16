@@ -1,0 +1,10 @@
+# Workspace-wide thresholds (CONTRIBUTING.md R9, R19). crates/olobook-core/clippy.toml repeats them and adds the
+# core's disallowed types and methods: clippy reads the nearest clippy.toml only.
+too-many-lines-threshold = 80
+too-many-arguments-threshold = 7
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-dbg-in-tests = true
+allow-print-in-tests = true
+allow-indexing-slicing-in-tests = true

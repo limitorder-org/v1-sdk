@@ -1,0 +1,113 @@
+[package]
+name = "olobook-sdk"
+description = "OloBook's Rust SDK: olobook-core with the I/O around it (v1-indexing-service docs/ARCHITECTURE.md, \"The SDK's two modes\"): an IndexerSource that follows an indexing service, a BackendSource that is a typed client of the backend, RPC simulation and sending, signer integration and the checks before signing."
+version = "0.3.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+olobook-core = { path = "../olobook-core" }
+alloy-primitives = { workspace = true, features = ["rlp"] }
+# Transaction encoding (EIP-1559 RLP).
+alloy-rlp = "0.3.12"
+futures-util = { version = "0.3.34", default-features = false, features = ["std", "sink"] }
+# The seed of each thick build's position draws (OLO_INDEXING 6), from the system's randomness: already in the tree, by
+# tokio-tungstenite's rand.
+getrandom = "0.2.17"
+# HTTP as the indexing service's own client: rustls with ring, no system OpenSSL (deny.toml).
+reqwest = { version = "0.13.5", default-features = false, features = ["http2", "rustls-no-provider"] }
+rustls = { version = "0.23.31", default-features = false, features = ["ring", "std", "tls12"] }
+# ECDSA over secp256k1 by libsecp256k1 (constant time; RustCrypto's crypto-bigint 0.5 has RUSTSEC-2026-0387).
+secp256k1 = { version = "0.31.1", default-features = false, features = ["std", "recovery"] }
+serde_json = "1.0.145"
+thiserror.workspace = true
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "time", "net"] }
+# The stream's WebSocket; wss by rustls (without its default features, so with the ring provider the clients install)
+# and the system's roots.
+tokio-tungstenite = { version = "0.24.0", features = ["rustls-tls-native-roots"] }
+url = "2.5.9"
+# The snapshot's compression (IS API 4.1: zstd level 3), decoded in pure Rust.
+ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
+# The `alloy` feature: any alloy transaction signer as the SDK's (signer::alloy). alloy 2.x on the alloy-primitives this
+# workspace takes; network and consensus without their default features, for the signer trait and the transaction alone.
+alloy-signer = { version = "2.8.0", optional = true }
+alloy-network = { version = "2.8.0", optional = true, default-features = false }
+alloy-consensus = { version = "2.8.0", optional = true, default-features = false, features = ["std"] }
+
+[features]
+# Any alloy transaction signer (AWS or GCP KMS, a Ledger, a Trezor, from the integrator's own alloy-signer-* crate) as
+# the SDK's signer: signer::alloy::AlloySigner. Without it, no alloy signer crate and no k256 are in the build.
+alloy = ["dep:alloy-signer", "dep:alloy-network", "dep:alloy-consensus"]
+
+[dev-dependencies]
+# Some test fixtures are gzipped (testdata/README.md).
+flate2 = "1.1.5"
+# Local mock servers of the indexing service and the backend (127.0.0.1 only, CONTRIBUTING.md R28).
+axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "query", "tokio", "ws"] }
+olobook-conformance = { path = "../olobook-conformance" }
+# A paused clock (tokio's test-util, no crate added): the stream's tests tell a wait from none by the order of events.
+tokio = { version = "1.54.1", features = ["test-util"] }
+# The mock indexing service compresses its snapshot as the service does (the reference zstd, level 3).
+zstd = { version = "0.14.5", default-features = false }
+# The alloy feature's tests: alloy's own local signer as a transaction signer (its keystore off), and test signers of
+# alloy's trait, which async-trait declares.
+alloy-signer-local = { version = "2.8.0", default-features = false }
+async-trait = "0.1.92"
+# The aws_kms example: alloy's AWS KMS signer, and the AWS SDK's configuration with its HTTPS client and runtime, which
+# alloy-signer-aws takes without.
+alloy-signer-aws = "2.8.0"
+aws-config = { version = "1.15.0", default-features = false, features = ["default-https-client", "rt-tokio"] }
+
+# The examples (README.md, "Examples"), one task each, in the mode their folder names: `cargo run -p olobook-sdk
+# --example <name>`. Each file's header gives its command and environment. tests/examples.rs runs the read-only ones
+# against the mock services.
+[[example]]
+name = "thin_markets"
+path = "examples/thin/markets.rs"
+
+[[example]]
+name = "thin_trades"
+path = "examples/thin/trades.rs"
+
+[[example]]
+name = "thin_account"
+path = "examples/thin/account.rs"
+
+[[example]]
+name = "thin_order"
+path = "examples/thin/order.rs"
+
+[[example]]
+name = "thin_contracts"
+path = "examples/thin/contracts.rs"
+
+[[example]]
+name = "thin_stream"
+path = "examples/thin/stream.rs"
+
+[[example]]
+name = "thick_book"
+path = "examples/thick/book.rs"
+
+[[example]]
+name = "thick_account"
+path = "examples/thick/account.rs"
+
+[[example]]
+name = "thick_order"
+path = "examples/thick/order.rs"
+
+[[example]]
+name = "thick_stream"
+path = "examples/thick/stream.rs"
+
+[[example]]
+name = "aws_kms"
+path = "examples/signers/aws_kms.rs"
+required-features = ["alloy"]
+
+[lints]
+workspace = true

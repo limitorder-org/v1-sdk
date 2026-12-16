@@ -1,0 +1,35 @@
+{
+  "scenario": "the scenario script that made devnet-c82f40b",
+  "actors": {
+    "D": "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
+    "M": "0x70997970c51812dc3a010c7d01b50e0d17dc79c8",
+    "P": "0x3c44cdddb6a900fa2b585dd299e03d12fa4293bc",
+    "Q": "0x90f79bf6eb2c4f870365e785982e1f101e93b906",
+    "R": "0x15d34aaf54267db7d7c367839aaf71a00a2c6a65",
+    "X": "0x9965507d1a55bcc2695c58ba16fb37d819b0a4dc",
+    "G": "0x976ea74026e726554db657fa54763abd0c3a0aa9",
+    "W": "0x14dc79964da2c08b23698b3d3cc7ca32193d9955"
+  },
+  "clones": {
+    "A": "0x16bc660b7939c725e24a97d9629ab4c942f9a3b9",
+    "B": "0x682f1835c8ba71934d0c66138d5b5dbaa5465d41",
+    "C": "0xa783cdc72e34a174cca57a6d9a74904d0bec05a9"
+  },
+  "strategies": {
+    "S": "0x6d544390eb535d61e196c87d6b9c80dcd8628acd",
+    "S2": "0xb1ede3f5ac8654124cb5124adf0fd3885cbdd1f7"
+  },
+  "createAt": {
+    "creator": "0x15d34aaf54267db7d7c367839aaf71a00a2c6a65",
+    "owner": "0x90f79bf6eb2c4f870365e785982e1f101e93b906",
+    "salt": "0xeb8a2281c9176e539fa57041ef944a269231d9e607d9ace47f1fae8922e568df",
+    "cloneAddress": "0x16bc660b7939c725e24a97d9629ab4c942f9a3b9"
+  },
+  "createWithAt": {
+    "creator": "0x3c44cdddb6a900fa2b585dd299e03d12fa4293bc",
+    "owner": "0x3c44cdddb6a900fa2b585dd299e03d12fa4293bc",
+    "salt": "0xd131ed8c50d6779ffa31bab060e28b6767332784b726799b10442a0c8a902054",
+    "cloneAddress": "0x682f1835c8ba71934d0c66138d5b5dbaa5465d41"
+  },
+  "implementation": "0x75537828f2ce51be7289709686a69cbfdbb714f1"
+}

@@ -1,0 +1,19 @@
+[package]
+name = "olobook-conformance"
+description = "Conformance tests of olobook-core against the frozen data in testdata/: three event streams of a local devnet, the oracle's book hash after each block it follows, the devnet chain's own words, its reorg, the core contracts' Solidity vectors, and the oracle's takes."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+alloy-primitives.workspace = true
+# Reads the frozen streams (JSON lines) and their gzipped files.
+flate2 = "1.1.5"
+olobook-core = { path = "../olobook-core" }
+serde_json = "1.0.154"
+
+[lints]
+workspace = true
