@@ -1,0 +1,29 @@
+# olobook-core's clippy configuration: the workspace thresholds (../../clippy.toml, which clippy does not read for
+# this crate) and the rules that keep the core deterministic and pure (CONTRIBUTING.md R2, R14).
+too-many-lines-threshold = 80
+too-many-arguments-threshold = 7
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-dbg-in-tests = true
+allow-print-in-tests = true
+allow-indexing-slicing-in-tests = true
+
+disallowed-types = [
+  { path = "std::collections::HashMap", reason = "R14: iteration order is not deterministic; use BTreeMap (STATE.md 1)" },
+  { path = "std::collections::HashSet", reason = "R14: iteration order is not deterministic; use BTreeSet (STATE.md 1)" },
+  { path = "std::time::SystemTime", reason = "R2: the core has no clock; time is the block's (ALGORITHMS.md 1.2)" },
+  { path = "std::time::Instant", reason = "R2: the core has no clock" },
+]
+
+disallowed-methods = [
+  { path = "std::time::SystemTime::now", reason = "R2: the core has no clock; time is the block's (ALGORITHMS.md 1.2)" },
+  { path = "std::time::Instant::now", reason = "R2: the core has no clock" },
+  { path = "std::env::var", reason = "R2: the core reads no environment" },
+  { path = "std::env::var_os", reason = "R2: the core reads no environment" },
+  { path = "std::env::vars", reason = "R2: the core reads no environment" },
+  { path = "std::env::vars_os", reason = "R2: the core reads no environment" },
+  { path = "rand::random", reason = "R2: the core has no randomness (STATE.md 1)", allow-invalid = true },
+  { path = "rand::thread_rng", reason = "R2: the core has no randomness (STATE.md 1)", allow-invalid = true },
+  { path = "rand::rng", reason = "R2: the core has no randomness (STATE.md 1)", allow-invalid = true },
+]
