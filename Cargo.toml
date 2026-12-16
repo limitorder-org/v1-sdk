@@ -1,0 +1,41 @@
+# The Rust workspace of v1-sdk (v1-indexing-service docs/ARCHITECTURE.md, "The Rust workspace in
+# v1-sdk").
+[workspace]
+resolver = "3"
+members = ["crates/olobook-conformance", "crates/olobook-core", "crates/olobook-sdk"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+repository = "https://github.com/limitorder-org/v1-sdk"
+publish = false
+
+[workspace.dependencies]
+alloy-primitives = { version = "1.7.3", default-features = false, features = ["std"] }
+num-bigint = "0.5.1"
+num-traits = "0.2.19"
+proptest = "1.12.0"
+thiserror = "2.0.21"
+
+# Lints every crate takes (CONTRIBUTING.md). olobook-core adds its own in its lib.rs.
+[workspace.lints.rust]
+rust_2018_idioms = { level = "deny", priority = -1 }
+unreachable_pub = "deny"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
+dbg_macro = "deny"
+expect_used = "deny"
+let_underscore_must_use = "deny"
+panic = "deny"
+print_stderr = "deny"
+print_stdout = "deny"
+todo = "deny"
+too_many_arguments = "deny"
+too_many_lines = "deny"
+unimplemented = "deny"
+unwrap_used = "deny"

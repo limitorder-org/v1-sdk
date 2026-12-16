@@ -1,0 +1,21 @@
+{
+  "oracle": {
+    "commit": "a89514f0c6ec1c4d1a70ae2e3246535a61bce23c",
+    "reducerVersion": 11
+  },
+  "node": "v22.4.1",
+  "tool": "the oracle's book-hash script",
+  "inputs": {
+    "blocks.jsonl": "ef871507cf7d3c32ca8be5b89c907df2d6c456aa57ef46f608ef3785f16dadf5",
+    "orphan.jsonl": "4136034096b0f0e9352b43a6db372c58792386c28951405ed414cfb0e2db8e76"
+  },
+  "output": "ts-book-hashes-orphan.jsonl",
+  "normalizations": [
+    "owner: the state starts with the deployer as its owner (createBookState), as STATE.md 2 and EVENTS.md 4.16 do",
+    "pending_owner: an undefined or zero pendingOwner is None (STATE.md 8.1)",
+    "fee_recipient: undefined before the first FeeRecipientSet is the zero address (never at a block boundary after the deployment block)",
+    "fee pots: a pot of 0 has no term (STATE.md 8.1, 9.1)",
+    "positions and slots: each one's latest word as the reducer's listener reported it, kept when the reducer drops an older version's maps (such a version never changes again)",
+    "warm ranges: each version's ranges as the reducer appended them, captured after each PoolWarmed; a range that wraps past 2^32 - 1 has its part from 0 first (STATE.md 2)"
+  ]
+}

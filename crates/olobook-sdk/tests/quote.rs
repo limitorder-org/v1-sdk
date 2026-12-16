@@ -1,0 +1,331 @@
+//! A taker's quote for the request's maker (BACKEND_API 3.4, `from` and `via`; TRANSACTIONS 3, "Own orders";
+//! OLO_INDEXING 3, 6). In thick mode, on the state an `IndexerSource` follows from a mock indexing service over
+//! devnet-full, the quote leaves out the orders of the request's maker, the wallet or the clone it goes `via`, as the
+//! engine's build of the same request does, and fills what that build fills; without a maker it is of every order. In
+//! thin mode a mock backend sees the request's `from` and `via` in `GET quote`'s query, and a quote asked to leave out
+//! any other maker is refused before a request is sent.
+
+#![cfg(test)]
+
+#[expect(
+    dead_code,
+    reason = "these tests follow the mock without a fault; its faults are the indexer tests'"
+)]
+mod support;
+
+use alloy_primitives::{Address, U256};
+use axum::Router;
+use axum::http::Uri;
+use olobook_conformance::meta;
+use olobook_core::engine::build::BuildContext;
+use olobook_core::engine::quote::{Fixed, TakeRequest};
+use olobook_core::engine::walk::{SimFill, TakeOutcome};
+use olobook_core::protocol::ids::{MarketId, Tick, VersionNo};
+use olobook_core::protocol::intent::{ConfirmedBounds, Funding};
+use olobook_core::state::{DeploymentState, OrderKey};
+use olobook_sdk::backend::BackendSource;
+use olobook_sdk::error::SdkError;
+use olobook_sdk::facts::ChainConfig;
+use olobook_sdk::indexer::IndexerSource;
+use olobook_sdk::rpc::Rpc;
+use olobook_sdk::trade::{Client, Mode, Quote, QuoteMaker, Seed, ThickOptions, build_thick};
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex};
+use support::mock_indexer::{Fault, Mock, follow};
+
+/// A node no test reaches: a quote reads none (the client is built with one all the same).
+fn no_node() -> Rpc {
+    Rpc::new(url::Url::parse("http://127.0.0.1:9").unwrap()).unwrap()
+}
+
+fn config(book: Address, router: Address) -> ChainConfig {
+    ChainConfig {
+        chain_id: 31_337,
+        book,
+        router,
+        broker_factory: None,
+        weth: None,
+    }
+}
+
+/// devnet-full's market 11 (testdata/streams/devnet-full), its one version 1 at spacing 1: three resting pool asks of
+/// q 0 and no sub-order ask, `W`'s 100,000 at tick 34,200,000 (P = 1), the 600,000 of a registered clone of another
+/// wallet `O` at 34,200,100 (P = 1.001) and `W`'s 1,000,000 at 34,200,300 (P = 1.003), each `P(t)` OLO_INDEXING 1.2's
+/// `(100,000 + t % 900,000) × 10^(t / 900,000 − 43)`.
+const MARKET: MarketId = MarketId(11);
+const VERSION: VersionNo = VersionNo(1);
+
+/// The market's wallet `W`, the clone, its owner `O`, and the version's fee in ppm, read from the records after the
+/// shape above is asserted.
+fn three_asks(state: &DeploymentState) -> (Address, Address, Address, u32) {
+    let book = state.book();
+    assert_eq!(book.market(MARKET).unwrap().current_version, VERSION);
+    let mut asks: Vec<(Tick, Address, U256, u8, VersionNo)> = book
+        .positions()
+        .filter(|((m, _, _), r)| *m == MARKET && !r.is_bid && !r.open.is_zero())
+        .map(|((_, v, _), r)| (r.tick, r.maker, r.open, r.q, *v))
+        .collect();
+    asks.sort();
+    let subs = book.slots().any(|((m, _, _, _), s)| {
+        *m == MARKET && (s.orders.iter().flatten()).any(|o| !o.is_bid && !o.open.is_zero())
+    });
+    assert!(!subs);
+    let [
+        (t0, w, o0, 0, VERSION),
+        (t1, clone, o1, 0, VERSION),
+        (t2, w2, o2, 0, VERSION),
+    ] = asks[..]
+    else {
+        panic!("market 11's asks: {asks:?}");
+    };
+    let owner = book.broker(clone).unwrap().owner;
+    assert_eq!(
+        (t0.0, t1.0, t2.0, w2, o0, o1, o2),
+        (
+            34_200_000,
+            34_200_100,
+            34_200_300,
+            w,
+            U256::from(100_000u32),
+            U256::from(600_000u32),
+            U256::from(1_000_000u32)
+        )
+    );
+    assert!(owner != w);
+    let fee_ppm = book.version((MARKET, VERSION)).unwrap().fee_ppm;
+    (w, clone, owner, fee_ppm)
+}
+
+/// A thick client on the state the source followed from the mock to devnet-full's last block.
+async fn thick() -> (Client, Arc<IndexerSource>, BuildContext) {
+    let meta = meta("devnet-full").unwrap();
+    let source = Arc::new(follow(Mock::devnet(300, 400, Fault::None)).await);
+    let ctx = BuildContext {
+        book: meta.book,
+        router: meta.config.router.unwrap(),
+        weth: None,
+        fee_on_transfer: BTreeSet::new(),
+        seed: 1,
+    };
+    let mode = Mode::Thick {
+        source: Arc::clone(&source),
+        options: ThickOptions {
+            seed: Seed::Fixed(ctx.seed),
+            ..ThickOptions::default()
+        },
+    };
+    let chain = config(meta.book, meta.config.router.unwrap());
+    (Client::new(mode, no_node(), chain), source, ctx)
+}
+
+/// A FOK buy of exactly 300,000 base on the market, no limit (BACKEND_API 3.2: an exact output is FOK).
+fn buy() -> TakeRequest {
+    TakeRequest::new(MARKET, Fixed::BaseOut(U256::from(300_000u32)), None)
+}
+
+async fn quoted(client: &Client, maker: Option<QuoteMaker>) -> TakeOutcome {
+    match client
+        .taker()
+        .quote(&buy(), maker, Funding::Wallet, None)
+        .await
+        .unwrap()
+    {
+        Quote::Engine(q) => q.outcome,
+        Quote::Backend(v) => panic!("thick: {v:?}"),
+    }
+}
+
+/// The maker of each pool order a take fills, as the records hold it, and its units.
+fn filled(state: &DeploymentState, fills: &[SimFill]) -> Vec<(Address, u32)> {
+    let maker = |f: &SimFill| match f.order {
+        OrderKey::Pool(key) => state.book().position(key).unwrap().maker,
+        OrderKey::Batch(..) => panic!("market 11 has no sub-order ask"),
+    };
+    fills.iter().map(|f| (maker(f), f.units)).collect()
+}
+
+/// The fills of the engine's build of the same market buy for `maker` (TRANSACTIONS 1-3), under the bounds a user
+/// confirms for the quote's totals at `limit`: the version, `maxIn` the quote and fee `paid`, `minOut` 300,000, no
+/// extra out (BACKEND_API 3.5).
+fn built(
+    source: &IndexerSource,
+    ctx: &BuildContext,
+    client: &Client,
+    maker: QuoteMaker,
+    limit: u32,
+    paid: U256,
+) -> Vec<SimFill> {
+    // Through a clone, its book account and then the wallet (a clone takes no wallet funding, BACKEND_API 3.1).
+    let funding = if maker.via.is_some() {
+        Funding::BookThenWallet
+    } else {
+        Funding::Wallet
+    };
+    let fixed = Fixed::BaseOut(U256::from(300_000u32));
+    let mut intent = client.taker().market(maker.from, MARKET, fixed, funding);
+    intent.via = maker.via;
+    let bounds = ConfirmedBounds {
+        limit_tick: Some(Tick(limit)),
+        version: Some(VERSION),
+        max_in: Some(paid),
+        min_out: Some(U256::from(300_000u32)),
+        max_extra_out: Some(U256::ZERO),
+        ..ConfirmedBounds::default()
+    };
+    let build = build_thick(source, &intent, &bounds, ctx).unwrap();
+    build.estimated.take.unwrap().fills
+}
+
+/// `ceil(sum × feePpm / 10^6)` (OLO_INDEXING 3, a buy's fee on the exact sum).
+fn fee(sum: u32, fee_ppm: u32) -> U256 {
+    (U256::from(sum) * U256::from(fee_ppm)).div_ceil(U256::from(1_000_000u32))
+}
+
+/// Spec: BACKEND_API 3.4 (with `from` and `via`, a quote leaves out the orders of the request's maker, the clone it
+/// goes via, as its build does, so that its fills are the build's at the same view); TRANSACTIONS 3 ("Own orders": the
+/// wallet is another maker of a request through its clone); OLO_INDEXING 6 (best price first), 3 (a buy's quote, the
+/// exact sum rounded once up, and its fee `ceil(sum × feePpm / 10^6)`)
+#[tokio::test]
+async fn through_a_clone_a_quote_fills_what_its_build_fills_and_none_of_the_clones_own() {
+    let (client, source, ctx) = thick().await;
+    let (w, clone, owner, fee_ppm) = source.read(three_asks).unwrap();
+    let through = QuoteMaker {
+        from: owner,
+        via: Some(clone),
+    };
+    let quote = quoted(&client, Some(through)).await;
+    // W's 100,000 at P = 1, then 200,000 of W's at P = 1.003, the clone's ask between them left out:
+    // 100,000 + 200,600 = 300,600.
+    let fills = source.read(|s| filled(s, &quote.fills)).unwrap();
+    assert_eq!(fills, vec![(w, 100_000), (w, 200_000)]);
+    assert_eq!(
+        (quote.base, quote.quote, quote.fee),
+        (
+            U256::from(300_000u32),
+            U256::from(300_600u32),
+            fee(300_600, fee_ppm)
+        )
+    );
+    let paid = U256::from(300_600u32) + fee(300_600, fee_ppm);
+    let build = built(&source, &ctx, &client, through, 34_200_300, paid);
+    assert_eq!(build, quote.fills);
+}
+
+/// Spec: BACKEND_API 3.4 (with `from` alone, a quote leaves out the wallet's own orders, as its build does; without a
+/// maker it is of every order and may hold the caller's own); TRANSACTIONS 3 ("Own orders": the wallet's clones are
+/// other makers); OLO_INDEXING 6, 3 (as above)
+#[tokio::test]
+async fn a_wallets_quote_fills_what_its_build_fills_and_none_of_its_own() {
+    let (client, source, ctx) = thick().await;
+    let (w, clone, _, fee_ppm) = source.read(three_asks).unwrap();
+    let direct = QuoteMaker { from: w, via: None };
+    let quote = quoted(&client, Some(direct)).await;
+    // W's two asks left out: 300,000 of the clone's at P = 1.001, 300,300.
+    let fills = source.read(|s| filled(s, &quote.fills)).unwrap();
+    assert_eq!(fills, vec![(clone, 300_000)]);
+    assert_eq!(
+        (quote.quote, quote.fee),
+        (U256::from(300_300u32), fee(300_300, fee_ppm))
+    );
+    let paid = U256::from(300_300u32) + fee(300_300, fee_ppm);
+    let build = built(&source, &ctx, &client, direct, 34_200_100, paid);
+    assert_eq!(build, quote.fills);
+    // Without a maker, every order: W's 100,000 at P = 1 and 200,000 of the clone's at 1.001, 300,200.
+    let every = quoted(&client, None).await;
+    let fills = source.read(|s| filled(s, &every.fills)).unwrap();
+    assert_eq!(fills, vec![(w, 100_000), (clone, 200_000)]);
+    assert_eq!(every.quote, U256::from(300_200u32));
+}
+
+/// A mock backend that answers every request with one quote (BACKEND_API 3.4: a buy filling nothing) and keeps each
+/// one's path and query pairs.
+async fn mock_backend() -> (url::Url, Arc<Mutex<Vec<(String, Vec<(String, String)>)>>>) {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let kept = Arc::clone(&seen);
+    let app = Router::new().fallback(move |uri: Uri| {
+        let kept = Arc::clone(&kept);
+        async move {
+            let query = url::form_urlencoded::parse(uri.query().unwrap_or("").as_bytes())
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect();
+            kept.lock().unwrap().push((uri.path().to_owned(), query));
+            let view = serde_json::json!({ "generation": 1, "block": 1, "hash": format!("0x{:064x}", 1), "time": 0 });
+            axum::Json(serde_json::json!({
+                "view": view, "marketId": 11, "version": 1, "fills": [], "amountIn": "0", "amountOut": "0",
+                "averagePrice": null, "fee": "0",
+                "suggestedBounds": { "limitTick": null, "maxIn": null, "minOut": null, "maxExtraOut": "0" },
+            }))
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.ok() });
+    (url::Url::parse(&format!("http://{addr}")).unwrap(), seen)
+}
+
+async fn thin() -> (Client, Arc<Mutex<Vec<(String, Vec<(String, String)>)>>>) {
+    let (base, seen) = mock_backend().await;
+    let backend = BackendSource::new(base, "31337").unwrap();
+    let chain = config(Address::repeat_byte(0xb0), Address::repeat_byte(0x70));
+    (Client::new(Mode::Thin { backend }, no_node(), chain), seen)
+}
+
+/// Spec: BACKEND_API 3.4 (`GET quote`'s parameters: the market, `side`, `quantity`, `timeInForce`, `funding`, and
+/// `from` with `via`, a clone of `from`, only with it; addresses lowercase, 1.2); TRANSACTIONS 3 ("Own orders": the
+/// request's maker, the wallet or the clone it goes `via`)
+#[tokio::test]
+async fn a_thin_quote_sends_the_wallet_and_the_clone_it_goes_via() {
+    let (client, seen) = thin().await;
+    let taker = client.taker();
+    let (wallet, clone) = (Address::repeat_byte(0xab), Address::repeat_byte(0xcd));
+    let mut req = buy();
+    for via in [None, Some(clone)] {
+        // The request's maker in `exclude` too: that one the backend leaves out.
+        req.exclude = BTreeSet::from([via.unwrap_or(wallet)]);
+        let maker = QuoteMaker { from: wallet, via };
+        let got = taker.quote(&req, Some(maker), Funding::Wallet, None);
+        assert!(matches!(got.await.unwrap(), Quote::Backend(_)));
+    }
+    let pairs = |p: &[(&str, &str)]| {
+        let named = p.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned()));
+        ("/v1/31337/quote".to_owned(), named.collect::<Vec<_>>())
+    };
+    let head = [
+        ("marketId", "11"),
+        ("side", "BUY"),
+        ("quantity", "300000"),
+        ("timeInForce", "FOK"),
+        ("funding", "wallet"),
+    ];
+    let from = ("from", "0xabababababababababababababababababababab");
+    let via = ("via", "0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd");
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![
+            pairs(&[&head[..], &[from]].concat()),
+            pairs(&[&head[..], &[from, via]].concat())
+        ]
+    );
+}
+
+/// Spec: BACKEND_API 3.4 (a quote leaves out the request's maker alone, by `from` and `via`: no parameter names another
+/// maker); TRANSACTIONS 3 ("Own orders": through a clone, the wallet is another maker)
+#[tokio::test]
+async fn a_thin_quote_asked_to_leave_out_another_maker_is_refused_unsent() {
+    let (client, seen) = thin().await;
+    let taker = client.taker();
+    let (wallet, clone) = (Address::repeat_byte(0xab), Address::repeat_byte(0xcd));
+    let mut req = buy();
+    req.exclude = BTreeSet::from([wallet, clone]);
+    let through = QuoteMaker {
+        from: wallet,
+        via: Some(clone),
+    };
+    let got = taker.quote(&req, Some(through), Funding::Wallet, None);
+    assert!(matches!(got.await, Err(SdkError::UnsentExclude(s)) if s == BTreeSet::from([wallet])));
+    let got = taker.quote(&req, None, Funding::Wallet, None);
+    assert!(
+        matches!(got.await, Err(SdkError::UnsentExclude(s)) if s == BTreeSet::from([wallet, clone]))
+    );
+    assert!(seen.lock().unwrap().is_empty());
+}
