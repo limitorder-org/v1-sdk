@@ -67,7 +67,7 @@ fn an_order_body_names_every_confirmed_bound() {
             "approval": "exact",
             "nativeIn": false,
             "unwrapOut": false,
-            "sdkVersion": "0.4.0",
+            "sdkVersion": SDK_VERSION,
         })
     );
 }
@@ -200,7 +200,7 @@ fn a_deposits_and_a_withdrawals_bodies() {
             "amount": "1000",
             "via": "0x00000000000000000000000000000000000000cc",
             "approval": "unlimited",
-            "sdkVersion": "0.4.0",
+            "sdkVersion": SDK_VERSION,
         })
     );
     let withdraw = intent(Action::Withdraw { token, amount }, Funding::Wallet);
@@ -213,7 +213,7 @@ fn a_deposits_and_a_withdrawals_bodies() {
             "token": "0x00000000000000000000000000000000000000bb",
             "amount": "1000",
             "via": null,
-            "sdkVersion": "0.4.0",
+            "sdkVersion": SDK_VERSION,
         })
     );
 }

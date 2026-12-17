@@ -1,7 +1,7 @@
 [package]
 name = "olobook-sdk"
 description = "OloBook's Rust SDK: olobook-core with the I/O around it (v1-indexing-service docs/ARCHITECTURE.md, \"The SDK's two modes\"): an IndexerSource that follows an indexing service, a BackendSource that is a typed client of the backend, RPC simulation and sending, signer integration and the checks before signing."
-version = "0.4.0"
+version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

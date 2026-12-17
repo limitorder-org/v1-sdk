@@ -107,9 +107,8 @@ pub(crate) struct TxState {
     /// The pool records a `Cancelled` of it ended, by position (EVENTS.md 5.6, a move's `grown_by`).
     pub(crate) cancelled: BTreeMap<PositionKey, CancelledRecord>,
     /// The pool records any cancel ended, a `Cancelled` or an Ops CANCEL, by position, each with its `open` just
-    /// before (EVENTS.md 5.6's second list, a `PairCancelled`'s amounts). It keeps every maker's, where that list keeps
-    /// those of clones with a strategy: a row reads only its strategy's clone's. Not state: dropped with the
-    /// transaction.
+    /// before (EVENTS.md 5.6's second list, a `PairCancelled`'s amounts): every maker's, a row reading only its
+    /// strategy's clone's. Not state: dropped with the transaction.
     pub(crate) ended: BTreeMap<PositionKey, CancelledRecord>,
     /// The clones whose home market it set (EVENTS.md 7.5).
     pub(crate) homes: BTreeSet<Address>,

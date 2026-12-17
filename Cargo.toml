@@ -5,7 +5,7 @@ resolver = "3"
 members = ["crates/olobook-conformance", "crates/olobook-core", "crates/olobook-sdk"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.5.1"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT"

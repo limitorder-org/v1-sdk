@@ -4,8 +4,9 @@ OloBook's SDK repository: the Rust workspace that holds `olobook-core`, the one 
 state, derived and engine rules, and `olobook-sdk`, the Rust SDK that adds the I/O around it. The design they follow
 lives in `v1-indexing-service` `docs/` ("The Rust workspace in v1-sdk" in its ARCHITECTURE.md).
 
-Each release replaces this repository's history with a single commit, so a commit an earlier release published may no
-longer be fetched: build the current one. The repository takes no pull requests and has no issue tracker.
+Each release is a commit on `main` with a tag named for its version, such as `v0.5.1`, which `olobook-core` and
+`olobook-sdk` share. Tags are never moved or deleted, so every release stays fetchable: depend on a release by its tag.
+The repository takes no pull requests and has no issue tracker.
 
 ## References
 
@@ -48,74 +49,9 @@ repository as a git dependency:
 olobook-core = { git = "https://github.com/limitorder-org/v1-sdk", rev = "<commit>" }
 ```
 
-## Changes in 0.4.0
+## Changes
 
-`olobook-sdk` 0.4.0 changes what a caller compiles against:
-
-- **`trades` reads the fill feed.** `trades` takes a `TradesQuery` and `min_block` in place of a market, `before` and
-  `limit`: a market, or none for every market's fills, a proprietary one's only with `include_proprietary`; a
-  `TradePage`, the newest fills (`Newest`), those below a newest-first page's `next` (`Before`), or oldest first from a
-  block (`FromBlock`) or above an oldest-first page's `next` (`After`), so that asking again with each page's `next`
-  follows the fills as they come; and `limit` (BACKEND_API 2, "Trades"). Each `Trade` gains `market_id`, `maker`, the
-  account whose order filled, `maker_owner`, the wallet behind it, and `rebate`, the fill's maker rebate, each none
-  where a backend that predates it leaves it out (1.1); `@trade`'s messages carry them too (6).
-- **A level's orders.** `DepthQuery` gains `orders`: each level of `depth` with the orders that make it up (2, "A
-  level's orders"). `Level` is generic over its orders, `Level<BookOrder>`, which `Level` names, for `bids` and `asks`,
-  each `BookOrder` with its position, the account holding it, the wallet behind it and its open amount, and
-  `Level<JitOrder>` for `jit_bids` and `jit_asks`, each `JitOrder` with its Broker clone, the clone's owner, its Flip to
-  Make pair and what a flip would add. A level's `orders` is none unless asked, and in `@depth`'s messages.
-  `thin_markets` and `thin_trades` follow the new types.
-
-## Changes in 0.3.0
-
-`olobook-sdk` 0.3.0 changes what a caller compiles against:
-
-- **Typed market data.** `BackendSource` reads `GET /v1/info` (`info`) and the market data of BACKEND_API 1.3 and 2
-  into the types of `backend::types`, each read field by field as `wire` reads the indexing service's answers. Amounts
-  are `U256`, ticks and ids the core's types, and prices stay the API's decimal strings. `exchange_info` and `depth`
-  return `Viewed<ExchangeInfo>` and `Viewed<Depth>`, a value with the view it was read at, instead of JSON;
-  `exchange_info` takes `include_proprietary`, `depth` takes a `MarketId` and a `DepthQuery`, and both take
-  `min_block`. `trades`,
-  `klines`, `ticker_24hr`, `tickers_24hr`, `ticker_price` and `ticker_prices` are new. `BackendView` moved to
-  `backend::types`, is still `backend::BackendView`, and gained the view's `time`. `get` stays for any other read.
-- **Typed account, orders, quotes and builds.** `account` returns `Viewed<Account>` and `open_orders` `Orders`, of an
-  `OrderPage` (a market, `before` and `limit`); `all_orders`, `order` (by `OrderLookup`, a pool order's id or a
-  sub-order's slot and index) and `my_trades` are new, each with `min_block` (BACKEND_API 4.3, 5.1). An order's
-  `kind` and `status` read a value this version does not know as `Other`. `quote` takes `min_block` and returns a
-  `BackendQuote`, and `trade::Quote::Backend` holds one. A build's `enforced`, `estimated` and `simulation` are
-  `Option<Enforced>`, `Option<Estimated>` and `Option<Simulation>`, none in a preview, and `simulation_skipped` is new
-  (3.6).
-- **A thin-mode stream.** `backend::BackendStream` follows the backend's WebSocket (BACKEND_API 6): `Topic`s of depth,
-  trades, candles and a wallet, read into `StreamEvent`s; its handshake names the client's `User-Agent` within the
-  client's connect limit. The caller drives it with `next`, and no task runs in the background. After any close, error,
-  or silence longer than `StreamOptions::idle`, it reconnects by itself: at once after a connection that carried
-  anything, otherwise after a wait doubling from `StreamOptions::reconnect` to 30 s. It then subscribes every topic again
-  and gives `Reconnected`, after which the caller re-aligns as 6, "Closes", says. `BackendSource::ws_url` names the
-  WebSocket, and `thin_stream` uses the stream.
-- **The fields `v1` added.** The typed reads take what BACKEND_API added to `v1` since its first backends, each new
-  field `None` where a backend that predates it leaves it out (1.1). `ExchangeInfo` holds the book's `listing` settings
-  beside its `markets`, each market with its `versions` and `listed_time` and each token with its `token_id` and `name`
-  (1.3). `DepthQuery` names `limit`, `merged`, `crossing` and `version`, and `Depth` holds the JIT levels apart
-  (`jit_bids`, `jit_asks`). `trades` takes `before` and its page gives `next`, each `Trade` its `taker` and `version`;
-  `Ticker24h` gains `quote_fee`, `base_usd_price` and `quote_usd_price` (2). `myTrades`' rows gain `version` (4.3), and
-  `brokers` reads a wallet's Broker clones, with their strategies and delegates' seats (5.3). The stream follows
-  `Topic::CrossingDepth` (`@depth@crossing`), its `StreamEvent::Depth` says `crossing`, and `StreamEvent::User` carries
-  the wallet's `trades` and `trades_complete` (6). `thin_markets` shows the listing settings and the JIT levels,
-  `thin_account` the wallet's Broker clones.
-- **A wallet's history, Flip to Make pairs and rebates.** `history` reads a page of a wallet's history (BACKEND_API
-  4.4), of the `HistoryKind`s and the `MarketScope` (a market or a pair) a `HistoryQuery` names, each `HistoryRow` with
-  its `HistoryEvent`: a fill, claim or cancel of the wallet's orders, a market order, a swap, a flip, a batch settle, a
-  Flip to Make pair's change, or `Other` for a kind this version does not know. `open_order_list` reads the wallet's
-  live Flip to Make pairs as `OrderList`s of their legs, each leg with its stored amount, and the JIT orders a flip
-  would add now (4.5); `rebates` reads its maker rebates in a `MarketScope` (5.4), saved vs taking in signed quote wei
-  (`I256`). An `Order`'s `orig_qty` is an `Option`: its filled total plus the amount it holds open, none for a closed
-  order whose closing row the indexing service no longer holds. Orders gain `maker`, `flip_pending` and `order_list_id`,
-  and an account's rows `accounts`, the wallet's and each clone's part (4.3, 5.1), each none where a backend that
-  predates it leaves it out. An account's rows also gain `flip_pending`, what claims of the wallet's flip-pending legs
-  would pay now, in neither `claimable` nor `locked` (5.1), none where the indexing service says null and where a
-  backend that predates it leaves it out. `thin_account` shows each order's remaining amount, the account holding it
-  and its Flip to Make pair, each account's part of a balance, and the wallet's Flip to Make pairs, its latest history
-  and its rebates in one market (`OLO_MARKET`).
+What each version changes for a caller is in [CHANGELOG.md](CHANGELOG.md), newest first.
 
 ## Examples
 
