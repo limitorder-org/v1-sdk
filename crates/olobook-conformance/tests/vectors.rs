@@ -1,6 +1,7 @@
 //! The Solidity vectors (testdata/vectors/solidity-f223b4e.jsonl, testdata/README.md "Vectors"): the core's price
 //! grid, `toUnits`, money rounding, the minQuote check, every params word, the tag and order id, and the take list's
-//! pool entries and batch groups, held to the values the core contracts' own libraries and encoders computed.
+//! pool entries and batch groups, held to the values the core contracts' own libraries and encoders computed; and every
+//! take that ran, held within the bounds its amount, FOK and worst entry tick give (TRANSACTIONS 2, "Price").
 
 #![cfg(test)]
 
@@ -299,4 +300,53 @@ fn batch_amount_word_vectors() {
             "{v}"
         );
     }
+}
+
+/// Spec: TRANSACTIONS 2 ("Price": every fill at its entry's tick or better, so the bounds derived from the ticks hold:
+/// a buy pays at most and receives at least, a sell pays at most and receives at least, what its amount, FOK's
+/// `maxLeft` and its worst entry tick give; with IOC nothing guarantees a least amount), 5 (check 6, which holds a
+/// take to them); held to what the core contracts' book charged and paid on each take that ran (a buy's quote paid is
+/// the logged quote plus the fee, a sell's received the quote less it)
+#[test]
+fn every_take_that_ran_stays_within_its_derived_bounds() {
+    use olobook_core::engine::quote::worst_of;
+    use olobook_core::protocol::params::mode;
+    let mut ran = 0;
+    for v in vectors("take") {
+        if v["error"].as_str().is_some_and(|e| e != "0x") {
+            continue;
+        }
+        let p = TakeParams::decode(n(&v, "params")).unwrap();
+        let list = TakeList::decode(&bytes(&v, "list")).unwrap();
+        let worst = list
+            .items()
+            .flat_map(|item| match item {
+                ListItem::Pool(e) => vec![e.tick],
+                ListItem::Batch(g) => g.ticks,
+            })
+            .reduce(|a, b| if p.buy_base { a.max(b) } else { a.min(b) });
+        let Some(worst) = worst else { continue };
+        let fok = p.mode & mode::FOK != 0;
+        let tolerance = if fok { p.max_left } else { p.amount };
+        let fee = Tag::of_config(n(&v, "c")).fee_ppm;
+        let quote_mode = p.mode & mode::QUOTE != 0;
+        let (quote, base) = worst_of(
+            p.buy_base,
+            quote_mode,
+            p.amount,
+            tolerance,
+            Tick(worst),
+            fee,
+        )
+        .unwrap();
+        // A buy: the quote paid, the base received. A sell: the quote received, the base paid.
+        let (quote_amount, base_amount) = (n(&v, "quoteAmount"), n(&v, "baseAmount"));
+        if p.buy_base {
+            assert!(quote_amount <= quote && base_amount >= base, "{v}");
+        } else {
+            assert!(base_amount <= base && quote_amount >= quote, "{v}");
+        }
+        ran += 1;
+    }
+    assert!(ran >= 70, "{ran} takes ran");
 }

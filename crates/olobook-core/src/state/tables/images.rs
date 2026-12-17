@@ -207,7 +207,7 @@ pub(crate) fn pool_row((market_id, version, pos): PositionKey, r: &PoolOrder) ->
 }
 
 /// A `pool_orders` row as its record and key; `None` for a row whose nullable column groups are half null.
-pub(crate) fn pool_record(row: &PoolOrderRow) -> Option<(PositionKey, PoolOrder)> {
+pub fn pool_record(row: &PoolOrderRow) -> Option<(PositionKey, PoolOrder)> {
     let svt = match (
         row.svt_best_tick,
         row.svt_walk_base,
@@ -355,7 +355,7 @@ pub(crate) fn batch_row(
 }
 
 /// A `batch_orders` row as its record: its created sub_index is its index (EVENTS.md 1.2).
-pub(crate) fn batch_record(row: &BatchOrderRow) -> BatchOrder {
+pub fn batch_record(row: &BatchOrderRow) -> BatchOrder {
     BatchOrder {
         idx: row.idx,
         incarnation: row.incarnation,

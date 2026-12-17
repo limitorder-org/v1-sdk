@@ -5,6 +5,30 @@ What each release of this repository changes for a caller, newest first. Each re
 (`olobook_core::REDUCER_VERSION`) or a change a caller's code must follow is a new minor version, and anything else a
 new patch version.
 
+## v0.5.2
+
+- The builder and the checks before signing hold every bound the user confirmed to what the calldata enforces, on every
+  request, as `docs/spec/TRANSACTIONS.md` 1's table of the bounds each request reads says: a book take's `maxIn` and
+  `minOut`, a LIMIT's and a deposit's `maxIn`, whatever the funding, `book_only` included, to the unit. A bound the
+  request does not read is refused, never built or signed as if it were absent: a deadline off the router, any bound
+  on a cancel, a claim, a ladder or a withdrawal, a take's rounding bound of another request. The builder answers
+  `BuildError::Unenforceable` naming it, the checks `Refusal::Bound`.
+- A book take's `maxIn` holds what its entries' ticks bound: its amount at the worst tick its list names, backups
+  included, and the fee. A caller that sets one for a take from the book account sets it at that bound, from the
+  quote's worst tick and amount, not at what the quote fills for: a `maxIn` below it is refused even when the fills
+  would cost less. A quote suggests no `maxIn` for the book's own funding, so a build of a quote's suggested bounds is
+  unaffected.
+- An amend requires `maxIn`: without it a build is a preview (`BuildError::Preview`), as the checks before signing
+  already did not sign it.
+- A claim with nothing to claim at the view is refused (`BuildError::NothingToDo`): the book would revert it.
+- Through a Broker clone, only a cancel or a claim settles where its release asks; every other operation settles
+  `Internal`, and a request that asks for its release to go to the wallet for one is refused (`Illegal`, `release`).
+- A thin client's build bodies carry every bound the user confirmed; one without bounds is as before.
+- `Refusal::Bound` names the bound a call goes past: `maxIn` and `minOut` where it said `amounts` or `the whole new
+  escrow`.
+- No change to the reducer, to the API's forms or to a type: no caller's code changes. An SDK of 0.5.1 signs what its
+  own checks accept: it holds these bounds only once upgraded.
+
 ## v0.5.1
 
 - `olobook-core` and `olobook-sdk` share the repository's version, 0.5.1; they were 0.1.0 and 0.4.0. A dependency that

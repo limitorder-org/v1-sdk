@@ -52,7 +52,7 @@ fn an_older_versions_take_is_signed_only_at_its_proved_tag() {
     let then = intent(buy_quantity(1_111_000), Funding::BookThenWallet);
     let bounds = ConfirmedBounds {
         version: Some(VersionNo(2)),
-        ..take_bounds()
+        ..book_bounds()
     };
     let honest = TakeParams {
         mode: mode::FOK | mode::AUTO,

@@ -155,6 +155,32 @@ fn opt_amount(v: Option<U256>) -> Value {
     v.map_or(Value::Null, |a| json!(wire::write_amount(a)))
 }
 
+/// Every bound the user confirmed, on a build body beside `POST order/build`'s (BACKEND_API 3.6: any body may carry
+/// `limitTick`, `maxIn`, `minOut`, `maxExtraOut`, `maxUnspent`, `maxUnsold` and `deadline`, which the build holds or
+/// refuses; TRANSACTIONS 1: a bound a request does not read is refused, never dropped). Only those given: a body without
+/// a bound the user did not give is as an older backend reads it. The confirmed `version` is a take's, and those
+/// bodies' `version` the order's.
+fn given_bounds(m: &mut serde_json::Map<String, Value>, bounds: &ConfirmedBounds) {
+    let amounts = [
+        ("maxIn", bounds.max_in),
+        ("minOut", bounds.min_out),
+        ("maxExtraOut", bounds.max_extra_out),
+        ("maxUnspent", bounds.max_unspent),
+        ("maxUnsold", bounds.max_unsold),
+    ];
+    for (name, value) in amounts {
+        if let Some(v) = value {
+            m.insert(name.into(), json!(wire::write_amount(v)));
+        }
+    }
+    if let Some(t) = bounds.limit_tick {
+        m.insert("limitTick".into(), json!(t.0));
+    }
+    if let Some(d) = bounds.deadline {
+        m.insert("deadline".into(), json!(d));
+    }
+}
+
 /// The common fields of a build body: `from`, market, `funding`, `via`, `sdkVersion`.
 fn base_body(intent: &Intent) -> serde_json::Map<String, Value> {
     let mut m = serde_json::Map::new();
@@ -251,6 +277,7 @@ fn order_body(
 /// `approval`, and `sdkVersion`; no market, no funding.
 fn account_request(
     intent: &Intent,
+    bounds: &ConfirmedBounds,
     endpoint: &'static str,
     (token, amount): (Address, U256),
 ) -> (&'static str, Value) {
@@ -272,6 +299,7 @@ fn account_request(
         m.insert("approval".into(), json!(approval));
     }
     m.insert("sdkVersion".into(), json!(SDK_VERSION));
+    given_bounds(&mut m, bounds);
     (endpoint, Value::Object(m))
 }
 
@@ -280,10 +308,10 @@ pub fn build_request(intent: &Intent, bounds: &ConfirmedBounds) -> (&'static str
     let mut m = base_body(intent);
     let endpoint = match intent.action {
         Action::Deposit { token, amount } => {
-            return account_request(intent, "account/deposit/build", (token, amount));
+            return account_request(intent, bounds, "account/deposit/build", (token, amount));
         }
         Action::Withdraw { token, amount } => {
-            return account_request(intent, "account/withdraw/build", (token, amount));
+            return account_request(intent, bounds, "account/withdraw/build", (token, amount));
         }
         Action::Order {
             side: s,
@@ -308,6 +336,7 @@ pub fn build_request(intent: &Intent, bounds: &ConfirmedBounds) -> (&'static str
             m.insert("tick".into(), json!(new_tick.0));
             m.insert("quantity".into(), json!(wire::write_amount(new_quantity)));
             m.insert("maxIn".into(), opt_amount(bounds.max_in));
+            given_bounds(&mut m, bounds);
             "order/amend/build"
         }
         Action::Cancel { order } | Action::Claim { order } => {
@@ -319,6 +348,7 @@ pub fn build_request(intent: &Intent, bounds: &ConfirmedBounds) -> (&'static str
                 (Some(_), Release::Wallet) => "OwnerWallet",
             };
             m.insert("release".into(), json!(release));
+            given_bounds(&mut m, bounds);
             if matches!(intent.action, Action::Cancel { .. }) {
                 "order/cancel/build"
             } else {
@@ -337,6 +367,7 @@ pub fn build_request(intent: &Intent, bounds: &ConfirmedBounds) -> (&'static str
                 .collect();
             m.insert("orders".into(), json!(subs));
             m.insert("mask".into(), mask.map_or(Value::Null, |k| json!(k)));
+            given_bounds(&mut m, bounds);
             "ladder/build"
         }
     };

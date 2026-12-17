@@ -9,7 +9,7 @@
 
 use alloy_primitives::{Address, U256};
 
-use super::{Build, BuildContext, BuildError, Enforced, Estimated, Need};
+use super::{BuildContext, BuildError, Estimated, Planned};
 use crate::engine::overlay::Overlay;
 use crate::protocol::calls::{BookCall, BrokerCall, Call};
 use crate::protocol::ids::TokenId;
@@ -25,7 +25,7 @@ fn illegal(parameter: &'static str) -> BuildError {
 }
 
 /// The registry id of `token`, refused when the book never registered it (UnknownToken).
-fn token_id(view: &Overlay<'_>, token: Address) -> Result<TokenId, BuildError> {
+pub(super) fn token_id(view: &Overlay<'_>, token: Address) -> Result<TokenId, BuildError> {
     view.state()
         .book()
         .tokens()
@@ -34,15 +34,15 @@ fn token_id(view: &Overlay<'_>, token: Address) -> Result<TokenId, BuildError> {
         .ok_or(illegal("token"))
 }
 
-/// A deposit of `amount` of `token`: its entry, and its need of `amount` to the entry's target.
+/// A deposit of `amount` of `token`: its entry, which spends `amount` of it (its need, `build`'s).
 pub(super) fn deposit(
     view: &Overlay<'_>,
     intent: &Intent,
     ctx: &BuildContext,
     order: (Address, U256),
-) -> Result<Build, BuildError> {
+) -> Result<Planned, BuildError> {
     let (token, amount) = order;
-    let id = token_id(view, token)?;
+    token_id(view, token)?;
     let limit = if intent.via.is_some() {
         CLONE_DEPOSIT_LIMIT
     } else {
@@ -58,21 +58,7 @@ pub(super) fn deposit(
             clone,
         ),
     };
-    Ok(Build {
-        main,
-        to,
-        value: U256::ZERO,
-        needs: vec![Need {
-            token: id,
-            spender: to,
-            amount,
-        }],
-        enforced: Enforced {
-            max_in: Some(amount),
-            ..Enforced::default()
-        },
-        estimated: Estimated::default(),
-    })
+    Ok(Planned::of(main, to, Estimated::default()))
 }
 
 /// A withdrawal of `amount` of `token`: its entry; it pulls nothing.
@@ -81,7 +67,7 @@ pub(super) fn withdraw(
     intent: &Intent,
     ctx: &BuildContext,
     order: (Address, U256),
-) -> Result<Build, BuildError> {
+) -> Result<Planned, BuildError> {
     let (token, amount) = order;
     token_id(view, token)?;
     // TRANSACTIONS 2: builders always name an amount below 2^256 − 1, so exactly `amount` leaves the account; a
@@ -93,14 +79,7 @@ pub(super) fn withdraw(
         None => (Call::Book(BookCall::Withdraw { token, amount }), ctx.book),
         Some(clone) => (Call::Broker(BrokerCall::Withdraw { token, amount }), clone),
     };
-    Ok(Build {
-        main,
-        to,
-        value: U256::ZERO,
-        needs: Vec::new(),
-        enforced: Enforced::default(),
-        estimated: Estimated::default(),
-    })
+    Ok(Planned::of(main, to, Estimated::default()))
 }
 
 #[cfg(test)]

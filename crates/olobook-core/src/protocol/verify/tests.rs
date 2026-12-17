@@ -3,6 +3,7 @@
 //! 50 ppm and a 5,000 bps share; tick 34,334,567 is P 2.34567 (OLO_INDEXING 6's worked market).
 
 mod account;
+mod bounds;
 mod ladder;
 mod maker;
 mod swap;
@@ -175,6 +176,14 @@ fn take_bounds() -> ConfirmedBounds {
     }
 }
 
+/// `take_bounds` for a take of the book's own entries, which read no deadline (TRANSACTIONS 1).
+fn book_bounds() -> ConfirmedBounds {
+    ConfirmedBounds {
+        deadline: None,
+        ..take_bounds()
+    }
+}
+
 fn swap_txs(s: Swap) -> Vec<UnsignedTx> {
     vec![
         approve(QUOTE, ROUTER, u(2_700_000)),
@@ -313,7 +322,7 @@ fn the_target_and_the_value() {
             settlement: None,
         }),
     )];
-    assert!(check(&clone_take, &take_bounds(), &main).is_ok());
+    assert!(check(&clone_take, &book_bounds(), &main).is_ok());
     let mut bad = facts();
     bad.clone = Some(CloneFacts {
         address: CLONE,
@@ -321,7 +330,7 @@ fn the_target_and_the_value() {
         owner: USER,
     });
     assert_eq!(
-        verify_response(&clone_take, &take_bounds(), &bad, &main),
+        verify_response(&clone_take, &book_bounds(), &bad, &main),
         Err(Refusal::Target { index: 0 })
     );
     bad.clone = Some(CloneFacts {
@@ -330,7 +339,7 @@ fn the_target_and_the_value() {
         owner: BOOK,
     });
     assert_eq!(
-        verify_response(&clone_take, &take_bounds(), &bad, &main),
+        verify_response(&clone_take, &book_bounds(), &bad, &main),
         Err(Refusal::Target { index: 0 })
     );
 }

@@ -116,7 +116,7 @@ Body: `{ "code": number, "msg": string, "details": object | null }`, as Binance'
 | HTTP | code | When |
 | --- | --- | --- |
 | 400 | -1100 | a malformed or out-of-range parameter, or an unknown or repeated one (a query parameter or a body field; `details.param`) |
-| 400 | -1013 | `unenforceable`: a hard constraint the chosen entry cannot enforce (TRANSACTIONS.md 1; `details.constraint`) |
+| 400 | -1013 | `unenforceable`: a bound the request does not read, or one the chain would not hold for the calldata built (TRANSACTIONS.md 1; `details.constraint`) |
 | 400 | -2010 | a LIMIT_MAKER that would cross at the view's block (TRANSACTIONS.md 3, "Crossing") |
 | 400 | -2011 | nothing to cancel, amend or claim: the order is not the user's, not live, or has nothing to claim |
 | 404 | -1121 | an unknown market or symbol; an unknown chain or path |
@@ -137,8 +137,8 @@ refusals of a take, OI 3) answers as follows. `the amount` is the request's amou
 | --- | --- |
 | a request no row of 3.1 allows | 400 -1100, `details.param` the parameter that makes it none |
 | a request that needs two main transactions | 400 -1100, `details.param` `type` |
-| a take without its confirmed bounds | 200, a preview (3.6) |
-| a hard constraint no allowed entry enforces | 400 -1013, `details.constraint` |
+| a build without a bound its request requires (TRANSACTIONS.md 1: a take's, an amend's `maxIn`) | 200, a preview (3.6) |
+| a bound the request does not read; a hard constraint no allowed entry enforces | 400 -1013, `details.constraint` |
 | nothing to cancel, amend or claim | 400 -2011 |
 | a LIMIT_MAKER that would cross | 400 -2010 |
 | a market the view does not hold | 404 -1121 |
@@ -329,12 +329,15 @@ bounds the user confirmed (3.5), so its fills may differ from the quote's while 
 A thin SDK holds no book, so it cannot check a backend's price, nor how much rounding a list needs: the orders' `q` is
 not in the calldata. It can check that what it signs stays inside bounds the user saw and accepted. So every take build
 (the `IOC` and `FOK` rows, and a `LIMIT GTC` that crosses) carries **absolute bounds**, each a number the user
-confirmed:
+confirmed. Every other build reads the bounds TRANSACTIONS.md 1's table gives its request (an amend's `maxIn`, for one),
+and refuses a bound it does not read (`-1013`), never builds as if it were not given:
 
 | Bound | Rows | What the SDK checks in the calldata |
 | --- | --- | --- |
 | `limitTick` (or `price`) | every take | every list entry's tick within it; a rest at it |
-| `maxIn`, `minOut` (token wei) | the router rows | `amountIn ≤ maxIn`; `amountOut ≥ minOut`, and `≥ X` for an exact-out request |
+| `maxIn` (token wei) | required on the router rows and an amend; optional on a book take, a `LIMIT` and a deposit (TRANSACTIONS.md 1) | the most the call can spend, from the wallet and the book account alike, `≤ maxIn`: the router's `amountIn`, else the bound TRANSACTIONS.md 2 derives from the calldata |
+| `minOut` (token wei) | required on the router rows; optional on a book take | the least the call receives `≥ minOut`: the router's `amountOut`, and `≥ X` for an exact-out request; a book take's FOK in the output's unit or the ticks' bound (TRANSACTIONS.md 2) |
+| `deadline` (unix seconds) | optional, the router rows only | the router's deadline in the future and at most it |
 | `maxExtraOut` | exact out: buy `quantity`, sell `quoteOrderQty` (FOK, 3.1) | `X ≤ A ≤ X + maxExtraOut` and `maxLeft ≤ A − X` (a buy's `maxLeft = A − X`) |
 | `maxUnspent` | exact in, buy `quoteOrderQty` | `A ≤ Q`, and `amountIn ≤ Q` on the router; with FOK, `A − maxLeft ≥ Q − maxUnspent` |
 | `maxUnsold` | exact in, sell `quantity` | `A ≤ X` and `X − A ≤ maxUnsold`; with FOK, `maxLeft = 0` |
@@ -348,8 +351,8 @@ The quote (3.4) gives the `version` and suggests each of the others from the eng
    rounding (extra, unspent or unsold) the request needs.
 2. The user confirms or edits those bounds. The SDK keeps the confirmed values locally, apart from anything a response
    later says.
-3. The client builds with exactly those bounds. A take build without them is answered as a preview only, with
-   `transactions: null`.
+3. The client builds with exactly those bounds, every one the user confirmed. A build without a bound its request
+   requires is answered as a preview only, with `transactions: null`.
 4. Before signing, the SDK recomputes every check of the table from the calldata, against the bounds it kept, not
    against the response's `enforced` (TRANSACTIONS.md 5). A bound it was not given, or a check it cannot make, means
    it does not sign.
@@ -364,20 +367,23 @@ from a source the backend does not control.
 | Endpoint | Body |
 | --- | --- |
 | `POST order/build` | `from`, the market, `side`, `type`, `timeInForce`, the amount (`quantity` or `quoteOrderQty`, 3.2), `limitTick` or `price` (required for every take and every `LIMIT`), `version` (required for every take, and for a `LIMIT GTC` that crosses at the view, whose fills are a take: the quote's, 3.4), `maxIn` and `minOut` (required on the router rows), `maxExtraOut`, `maxUnspent` or `maxUnsold` (required where 3.5 lists them), `funding`, `deadline`, `via` (a clone of `from`, or none), `approval` (`exact` or `unlimited`); on the router rows only, `nativeIn` and `unwrapOut` (booleans, default false: native ETH in, `msg.value = amountIn`, and the WETH out unwrapped to ETH, TRANSACTIONS.md 2, 5) |
-| `POST order/amend/build` | `from`, the market, the order, new `tick` or `price`, new `quantity`, `funding`, `maxIn`, `via` |
+| `POST order/amend/build` | `from`, the market, the order, new `tick` or `price`, new `quantity`, `funding`, `maxIn` (required: without it, a preview), `via` |
 | `POST order/cancel/build`, `POST order/claim/build` | `from`, the market, the order, `release` (`book` or `wallet`; for a clone, `Internal` or `OwnerWallet`; default `book`), `via`; `funding` is accepted and not read |
 | `POST ladder/build` | `from`, the market, `slot`, `orders` (four entries by index, each `{ side, tick, quantity }` or null), `mask` (the sub-orders a modify may change: TRANSACTIONS.md 5), `funding`, `via` |
 | `POST account/deposit/build` | `from`, `token` (the token's address), `amount` (above 0), `via` (a clone of `from`, or none), `approval` (`exact` or `unlimited`) |
 | `POST account/withdraw/build` | `from`, `token`, `amount` (above 0 and below 2^256 − 1, TRANSACTIONS.md 2), `via` |
 
-Every body also carries `sdkVersion` (1.1). The market is `marketId`, or `symbol`, whose default market it names
-(1.3); `marketId` wins. The order is `kind` `"pool"` with `version` and `position`, or `kind` `"batch"` with `version`,
-`slot` and `index`, all fields of the body; a pool order may be named by its `orderId` instead (`pos | tag`,
+Every body also carries `sdkVersion` (1.1), and every bound of 3.5 the user confirmed: besides the order build's own,
+`limitTick`, `maxIn`, `minOut`, `maxExtraOut`, `maxUnspent`, `maxUnsold` and `deadline` may be in any body of the table,
+each held or refused as TRANSACTIONS.md 1's table says for the request (an amend's, a cancel's and a claim's `version`
+is the order's, and an amend's `price` its new price). The market is `marketId`, or `symbol`, whose default market it
+names (1.3); `marketId` wins. The order is `kind` `"pool"` with `version` and `position`, or `kind` `"batch"` with
+`version`, `slot` and `index`, all fields of the body; a pool order may be named by its `orderId` instead (`pos | tag`,
 OI 1.4), whose tag gives its version. A ladder's `side` is `BUY` or `SELL`, its `quantity` an amount (1.2). The backend
 picks a ladder's call (post, replace, modify or cancel) from the slot's state at the view (OI 6, "Batch slots"),
-building a modify only when the request names its `mask`. A deposit or a withdrawal carries no market: an account
-is per token. Their answers are those of every build: a deposit has its token's approval group (TRANSACTIONS.md 4),
-a withdrawal none; `enforced.maxIn` is a deposit's `amount` (TRANSACTIONS.md 2, "Deposits and withdrawals").
+building a modify only when the request names its `mask`. A deposit or a withdrawal carries no market: an account is per
+token. Their answers are those of every build: a deposit has its token's approval group (TRANSACTIONS.md 4), a
+withdrawal none; `enforced.maxIn` is a deposit's `amount` (TRANSACTIONS.md 2, "Deposits and withdrawals").
 
 Each answers:
 
@@ -425,8 +431,8 @@ Each answers:
   version and position), `tick` and `quantity`; a cancel's or a claim's `order` and `release`; a ladder's `slot`,
   `orders` and `mask`; a deposit's or a withdrawal's `token` and `amount`, with `marketId` and `funding` null.
 
-A take build without its confirmed bounds (3.5) is a preview: `200` with `view` and `intent`, and every other field
-null.
+A build without a bound its request requires (3.5; TRANSACTIONS.md 1) is a preview: `200` with `view` and `intent`,
+and every other field null.
 
 **Which version an order lands in.** A `place`, and the rest of a `takeThenRest`, land in the market's version current
 **at inclusion** (core `_checkCurrent`, `takeThenRest`'s `_current`). When the market moves to a new version between
@@ -659,11 +665,14 @@ indexing service's (IS API.md 6.4), read at or above the task's view (IS API.md 
 openOrders, openValue, summary, lifetime, unclaimed, unclaimedComplete, rows, next }`
 
 - **The last 24 hours** (IS ALGORITHMS.md 6, 8, 9): `apr`, a decimal string of 8 places, null when not computed;
-  `rebate24h`, quote wei; `avgLiquidity24h`, quote wei; `markets`, the same per market of the scope, `[{ marketId, apr,
-  rebate24h, avgLiquidity24h }]`; `cells`, the 96 15-minute cells oldest first, `{ rebate, fills, volume }`;
-  `savedVsTaking24h`. When the indexing service's history does not cover the last 24 hours, `covered24h` is false,
-  `uncoveredReason` says why (`history_incomplete`), and `apr`, `rebate24h`, `cells` and `savedVsTaking24h` are null.
-- `openOrders`, `openValue`: the wallet's live orders in the scope and their value now, quote wei.
+  `rebate24h`, quote wei; `avgLiquidity24h`, quote wei, the mean value of its book orders and its JIT orders (IS
+  ALGORITHMS.md 9: a whole hour `H`'s JIT orders are those of its legs flip-pending at `H`, 7.3's "now" being `H`);
+  `markets`, the same per market of the scope, `[{ marketId, apr, rebate24h, avgLiquidity24h }]`; `cells`, the 96
+  15-minute cells oldest first, `{ rebate, fills, volume }`; `savedVsTaking24h`. When the indexing service's history
+  does not cover the last 24 hours, `covered24h` is false, `uncoveredReason` says why (`history_incomplete`), and
+  `apr`, `rebate24h`, `cells` and `savedVsTaking24h` are null.
+- `openOrders`, `openValue`: the wallet's live orders in the scope, and the value now of those and of its JIT orders
+  (IS ALGORITHMS.md 9.2), quote wei.
 - `lifetime`: `{ paid, unclaimed }`, quote wei: the rebates the scope's orders were ever paid, null when the indexing
   service imported its deployment from a snapshot, whose tables lack the orders that ended before the import; and what
   claims of its live orders would pay now.

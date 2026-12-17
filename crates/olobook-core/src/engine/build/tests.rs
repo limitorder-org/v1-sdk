@@ -6,6 +6,7 @@ use alloy_primitives::{Address, U256};
 use super::*;
 use crate::derived::fixtures::{clone, owner, with_clone};
 use crate::engine::fixtures::*;
+use crate::protocol::calls::{BookCall, BrokerCall};
 use crate::protocol::ids::Slot;
 use crate::protocol::intent::{
     ApprovalMode, LadderOrder, OrderRef, OrderType, Release, TimeInForce,
@@ -15,6 +16,8 @@ use crate::state::test_support::logs::*;
 fn u(v: u64) -> U256 {
     U256::from(v)
 }
+
+mod bounds;
 
 const ROUTER: Address = Address::repeat_byte(0x77);
 const CLONE: Address = Address::repeat_byte(0xc1);
@@ -489,7 +492,8 @@ fn through_its_clone_a_limit_at_the_clones_own_ask_rests() {
 
 /// Spec: OLO_INDEXING 3 (modify, cancel, claim: NotOrderOwner unless the caller is the address the word holds), 2 (a
 /// pool word's owner field is the maker's whole address, the clone's for its order); TRANSACTIONS 2 (through a clone,
-/// its owner's amend and cancel are the clone's entries); BACKEND_API 1.5 (-2011: not the user's order)
+/// its owner's amend and cancel are the clone's entries; an amend's maxIn its whole new escrow), 1 (an amend requires
+/// maxIn); BACKEND_API 1.5 (-2011: not the user's order)
 #[test]
 fn a_clones_order_is_amended_and_cancelled_through_the_clone_alone() {
     let chain = with_a_clones_ask(ASK + 5);
@@ -519,7 +523,12 @@ fn a_clones_order_is_amended_and_cancelled_through_the_clone_alone() {
         new_tick: Tick(ASK + 6),
         new_quantity: u(1_000_000),
     };
-    let b = build(&view, &through_the_clone(amend), &none, &ctx()).unwrap();
+    // An ask's whole new escrow, its stored base (TRANSACTIONS 2), the maxIn an amend requires (1).
+    let escrow = ConfirmedBounds {
+        max_in: Some(u(1_000_000)),
+        ..none
+    };
+    let b = build(&view, &through_the_clone(amend), &escrow, &ctx()).unwrap();
     let Call::Broker(BrokerCall::Op {
         op: MarketOp::Modify { p, .. },
         ..

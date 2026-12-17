@@ -145,8 +145,9 @@ fn filled(state: &DeploymentState, fills: &[SimFill]) -> Vec<(Address, u32)> {
 }
 
 /// The fills of the engine's build of the same market buy for `maker` (TRANSACTIONS 1-3), under the bounds a user
-/// confirms for the quote's totals at `limit`: the version, `maxIn` the quote and fee `paid`, `minOut` 300,000, no
-/// extra out (BACKEND_API 3.5).
+/// confirms for the quote's totals at `limit`: the version, no extra out, and on the router `maxIn` the quote and fee
+/// `paid` and `minOut` 300,000 (BACKEND_API 3.5). Through a clone the take is the book's, whose `maxIn` and `minOut`
+/// are optional and held to the bounds its entries' ticks give (TRANSACTIONS 1, 2): none is confirmed.
 fn built(
     source: &IndexerSource,
     ctx: &BuildContext,
@@ -164,11 +165,12 @@ fn built(
     let fixed = Fixed::BaseOut(U256::from(300_000u32));
     let mut intent = client.taker().market(maker.from, MARKET, fixed, funding);
     intent.via = maker.via;
+    let router = maker.via.is_none();
     let bounds = ConfirmedBounds {
         limit_tick: Some(Tick(limit)),
         version: Some(VERSION),
-        max_in: Some(paid),
-        min_out: Some(U256::from(300_000u32)),
+        max_in: router.then_some(paid),
+        min_out: router.then_some(U256::from(300_000u32)),
         max_extra_out: Some(U256::ZERO),
         ..ConfirmedBounds::default()
     };

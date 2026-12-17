@@ -15,7 +15,6 @@
 
 mod account;
 mod approvals;
-mod bounds;
 mod checks;
 mod claims;
 

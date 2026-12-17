@@ -1,8 +1,9 @@
 //! The protocol layer (v1-indexing-service docs/ARCHITECTURE.md, "The Rust workspace in v1-sdk"): the book's
 //! identities, strict log decoding (EVENTS.md 1.5, 3), its packed words and the price grid (OLO_INDEXING 1.2); the
 //! calls a transaction makes, their params words, take lists and op streams, read strictly and written (OLO_INDEXING 3;
-//! OLO_ROUTER Interface; IBROKER), and the intent a build starts from (TRANSACTIONS 1). It depends on nothing else in
-//! this crate.
+//! OLO_ROUTER Interface; IBROKER), the intent a build starts from (TRANSACTIONS 1), and what the chain enforces of a call
+//! against the bounds the user confirmed, which the builder and the checks before signing share (TRANSACTIONS 1, 2, 5).
+//! It depends on nothing else in this crate.
 
 pub mod abi;
 pub mod amount;
@@ -10,6 +11,7 @@ pub mod batch_word;
 pub mod broker_ops;
 pub mod calls;
 pub mod config_word;
+pub(crate) mod enforce;
 pub mod error;
 pub mod events;
 pub mod fills;

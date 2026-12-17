@@ -2,7 +2,10 @@
 //! call, its value, the approval it needs, what the chain enforces of it and what the build only estimates. The entry
 //! is the one TRANSACTIONS 2's table allows for the intent's row (router `swap` for a wallet-funded take, the book's or
 //! the clone's entry otherwise), its settle flags those of the funding, and a hard constraint is met only by a bound
-//! the chain enforces: otherwise `unenforceable`, naming it. v1 builds and signs no permit entry and no `swapRoute`
+//! the chain enforces: every bound the user confirmed is held, as TRANSACTIONS 1's table says the request reads it, to
+//! what the call built enforces (`protocol::enforce`, the same the checks before signing run on the calldata),
+//! otherwise `unenforceable`, naming it, or a preview without a bound the request requires; the approvals are what the
+//! call can spend of each token it pulls from the wallet. v1 builds and signs no permit entry and no `swapRoute`
 //! (TRANSACTIONS 3; 4, "No permits in v1"). An account's deposit and withdrawal are `account`'s (TRANSACTIONS 2,
 //! "Deposits and withdrawals").
 
@@ -14,7 +17,8 @@ use crate::engine::ladder::LadderRequest;
 use crate::engine::overlay::Overlay;
 use crate::engine::quote::{Fixed, TakeQuote, TakeRequest, quote};
 use crate::engine::walk::TakeOutcome;
-use crate::protocol::calls::{BookCall, BrokerCall, Call, RouterCall, Swap};
+use crate::protocol::calls::{Call, RouterCall, Swap};
+use crate::protocol::enforce::{self, Held, Mismatch, Spend, Underived};
 use crate::protocol::ids::{MarketId, Pos, Tick, TokenId, VersionNo};
 use crate::protocol::intent::{
     Action, Amount, ConfirmedBounds, Exact, Funding, Illegal, Intent, Row, Side,
@@ -137,7 +141,32 @@ fn tokens(view: &Overlay<'_>, market: MarketId) -> Result<(TokenId, TokenId), Bu
     Ok((m.base_id, m.quote_id))
 }
 
-/// The build of an intent under the bounds the user confirmed.
+/// What an entry's plan builds: the main call, its target and value, its estimate, and for an amend of a pool order the
+/// order's side, which its params do not carry.
+struct Planned {
+    main: Call,
+    to: Address,
+    value: U256,
+    estimated: Estimated,
+    order_side: Option<bool>,
+}
+
+impl Planned {
+    fn of(main: Call, to: Address, estimated: Estimated) -> Self {
+        Self {
+            main,
+            to,
+            value: U256::ZERO,
+            estimated,
+            order_side: None,
+        }
+    }
+}
+
+/// The build of an intent under the bounds the user confirmed: the entry its row allows, planned at the view; then what
+/// the chain enforces of the call built, against every bound the user confirmed as the request reads it
+/// (`protocol::enforce`: missing, a preview; unread, past what the call enforces, or not bounded by it,
+/// `unenforceable`), and the approvals of what it pulls from the wallet.
 pub fn build(
     view: &Overlay<'_>,
     intent: &Intent,
@@ -145,16 +174,44 @@ pub fn build(
     ctx: &BuildContext,
 ) -> Result<Build, BuildError> {
     let row = intent.row()?;
-    let router_row = matches!(row, Row::RouterSwap { .. });
-    if bounds.deadline.is_some() && !router_row {
-        return Err(unenforceable("deadline"));
-    }
+    let reads = enforce::reads(intent)?;
+    let planned = plan(view, intent, bounds, ctx, row)?;
+    let held = enforce::enforced(&planned.main, planned.order_side).map_err(|e| match e {
+        Underived::Arithmetic(e) => BuildError::Engine(EngineError::Arithmetic(e)),
+        // The plans build only the entries TRANSACTIONS 2 allows, and give an amend's side.
+        Underived::Form(_) | Underived::Side => BuildError::Illegal(Illegal { parameter: "type" }),
+    })?;
+    enforce::compare(&reads, bounds, &held).map_err(|m| match m {
+        Mismatch::Missing(bound) => preview(bound),
+        Mismatch::Unenforceable(constraint) | Mismatch::Exceeded(constraint) => {
+            unenforceable(constraint)
+        }
+    })?;
+    let needs = needs(view, intent, planned.to, held.spend)?;
+    Ok(Build {
+        main: planned.main,
+        to: planned.to,
+        value: planned.value,
+        needs,
+        enforced: enforced_of(row, &held),
+        estimated: planned.estimated,
+    })
+}
+
+/// The entry an intent's row allows, planned at the view.
+fn plan(
+    view: &Overlay<'_>,
+    intent: &Intent,
+    bounds: &ConfirmedBounds,
+    ctx: &BuildContext,
+    row: Row,
+) -> Result<Planned, BuildError> {
     match (row, intent.action) {
         (Row::RouterSwap { exact, fok }, Action::Order { side, amount, .. }) => {
             router_take(view, intent, bounds, ctx, (exact, fok, side, amount))
         }
-        (Row::BookTake { exact, fok }, Action::Order { side, amount, .. }) => {
-            book_take(view, intent, bounds, ctx, (exact, fok, side, amount))
+        (Row::BookTake { fok, .. }, Action::Order { side, amount, .. }) => {
+            book_take(view, intent, bounds, ctx, (fok, side, amount))
         }
         (Row::LimitGtc | Row::LimitMaker, Action::Order { side, amount, .. }) => limit_order(
             view,
@@ -171,7 +228,7 @@ pub fn build(
                 new_tick,
                 new_quantity,
             },
-        ) => amend(view, intent, bounds, ctx, (order, new_tick, new_quantity)),
+        ) => amend(view, intent, ctx, (order, new_tick, new_quantity)),
         (Row::Settle, Action::Cancel { order }) => settle(view, intent, ctx, order, false),
         (Row::Settle, Action::Claim { order }) => settle(view, intent, ctx, order, true),
         (Row::Ladder, Action::Ladder { slot, orders, .. }) => ladder(
@@ -193,6 +250,51 @@ pub fn build(
             account::withdraw(view, intent, ctx, (token, amount))
         }
         _ => Err(BuildError::Illegal(Illegal { parameter: "type" })),
+    }
+}
+
+/// The approvals a build needs (TRANSACTIONS 4): for each token the main pulls from the wallet, all it can spend of
+/// it, to the main's target; none when it does not pull.
+fn needs(
+    view: &Overlay<'_>,
+    intent: &Intent,
+    spender: Address,
+    spend: Spend,
+) -> Result<Vec<Need>, BuildError> {
+    if !enforce::pulls(intent) {
+        return Ok(Vec::new());
+    }
+    let each = match spend {
+        Spend::Market { base, quote } => {
+            let (base_id, quote_id) = tokens(view, intent.market)?;
+            vec![(base_id, base), (quote_id, quote)]
+        }
+        Spend::Token { token, amount } => vec![(account::token_id(view, token)?, amount)],
+    };
+    Ok(each
+        .into_iter()
+        .filter(|(_, amount)| !amount.is_zero())
+        .map(|(token, amount)| Need {
+            token,
+            spender,
+            amount,
+        })
+        .collect())
+}
+
+/// What a build answers as enforced (BACKEND_API 3.6, `enforced`): the worst tick a take's entries name or the tick an
+/// order rests at, the most of the input token spent, the least of the output received and the router's deadline,
+/// each null where the call has none; a ladder's all null, which no one `maxIn` holds (TRANSACTIONS 2).
+fn enforced_of(row: Row, held: &Held) -> Enforced {
+    if row == Row::Ladder {
+        return Enforced::default();
+    }
+    Enforced {
+        limit_tick: held.limit.map(|(tick, _)| tick),
+        max_in: held.spend.one(),
+        min_out: held.min_out,
+        // A router swap without a confirmed deadline names the last second (`router_take`): none.
+        deadline: held.deadline.filter(|d| *d != u64::MAX),
     }
 }
 
@@ -230,7 +332,7 @@ fn fixed_of(side: Side, amount: Amount) -> Fixed {
 }
 
 /// The take a request is sent as, on the confirmed version and limit, the request maker's own orders left out
-/// (TRANSACTIONS 3, "Own orders"), its rounding held to the confirmed bound (BACKEND_API 3.5's table).
+/// (TRANSACTIONS 3, "Own orders"); its rounding is held to the confirmed bound with the rest (`build`).
 fn take_quote(
     view: &Overlay<'_>,
     intent: &Intent,
@@ -245,71 +347,13 @@ fn take_quote(
     req.fok = fok;
     // TRANSACTIONS 3, "Own orders": the request's maker alone, the wallet or the clone it goes via.
     req.exclude.insert(maker_of(intent));
-    let q = quote(view, &req)?;
-    check_rounding(&q, fixed, fok, bounds)?;
-    Ok(q)
+    Ok(quote(view, &req)?)
 }
 
-/// BACKEND_API 3.5: exact out `X ≤ A ≤ X + maxExtraOut` and `maxLeft ≤ A − X`; a quote buy `A ≤ Q` and with FOK `A −
-/// maxLeft ≥ Q − maxUnspent`; a base sell `A ≤ X`, `X − A ≤ maxUnsold` and with FOK `maxLeft = 0`.
-fn check_rounding(
-    q: &TakeQuote,
-    fixed: Fixed,
-    fok: bool,
-    bounds: &ConfirmedBounds,
-) -> Result<(), BuildError> {
-    let (a, left) = (q.params.amount, q.params.max_left);
-    let ok = match fixed {
-        Fixed::BaseOut(x) | Fixed::QuoteOut(x) => {
-            let extra = bounds.max_extra_out.ok_or(preview("maxExtraOut"))?;
-            // Each subtraction is after the comparison that orders its operands, or a clamp at 0 the check reads as such.
-            a >= x && a.saturating_sub(x) <= extra && (!fok || left <= a.saturating_sub(x))
-        }
-        Fixed::QuoteIn(q_in) => {
-            let unspent = bounds.max_unspent.ok_or(preview("maxUnspent"))?;
-            // A clamp at 0: an unspent bound above Q asks nothing of A.
-            a <= q_in && (!fok || a.saturating_sub(left) >= q_in.saturating_sub(unspent))
-        }
-        Fixed::BaseIn(x) => {
-            let unsold = bounds.max_unsold.ok_or(preview("maxUnsold"))?;
-            // a ≤ x is checked first: x − a does not saturate.
-            a <= x && x.saturating_sub(a) <= unsold && (!fok || left.is_zero())
-        }
-    };
-    if ok {
-        Ok(())
-    } else {
-        Err(unenforceable("rounding"))
-    }
-}
-
-/// A take's input and output tokens.
-fn take_tokens(
-    view: &Overlay<'_>,
-    market: MarketId,
-    buy: bool,
-) -> Result<(TokenId, TokenId), BuildError> {
+/// A take's output token.
+fn output_token(view: &Overlay<'_>, market: MarketId, buy: bool) -> Result<TokenId, BuildError> {
     let (base, quote) = tokens(view, market)?;
-    Ok(if buy { (quote, base) } else { (base, quote) })
-}
-
-/// The worst entry tick of a quote's list.
-fn worst_tick(q: &TakeQuote, buy: bool) -> Option<Tick> {
-    use crate::protocol::take_list::ListItem;
-    q.list
-        .items()
-        .flat_map(|item| match item {
-            ListItem::Pool(e) => vec![e.tick],
-            ListItem::Batch(g) => g.ticks,
-        })
-        .map(Tick)
-        .reduce(|a, b| {
-            if (buy && b > a) || (!buy && b < a) {
-                b
-            } else {
-                a
-            }
-        })
+    Ok(if buy { base } else { quote })
 }
 
 type TakeShape = (Exact, bool, Side, Amount);
@@ -322,14 +366,15 @@ fn router_take(
     bounds: &ConfirmedBounds,
     ctx: &BuildContext,
     shape: TakeShape,
-) -> Result<Build, BuildError> {
+) -> Result<Planned, BuildError> {
     let (exact, fok, side, amount) = shape;
     let max_in = bounds.max_in.ok_or(preview("maxIn"))?;
     let min_out = bounds.min_out.ok_or(preview("minOut"))?;
     let fixed = fixed_of(side, amount);
     let q = take_quote(view, intent, bounds, fixed, fok)?;
     let buy = fixed.buy();
-    let (token_in, token_out) = take_tokens(view, intent.market, buy)?;
+    let token_out = output_token(view, intent.market, buy)?;
+    let token_in = output_token(view, intent.market, !buy)?;
     if ctx.fee_on_transfer.contains(&token_out) && !min_out.is_zero() {
         return Err(unenforceable("minOut"));
     }
@@ -344,9 +389,6 @@ fn router_take(
         Exact::In => q.params.amount,
         Exact::Out => max_in,
     };
-    if amount_in > max_in {
-        return Err(unenforceable("maxIn"));
-    }
     let amount_out = match fixed {
         Fixed::BaseOut(x) | Fixed::QuoteOut(x) => x.max(min_out),
         Fixed::BaseIn(_) | Fixed::QuoteIn(_) => min_out,
@@ -371,50 +413,34 @@ fn router_take(
         },
         list: q.list.clone(),
     };
-    let value = if intent.native_in {
-        amount_in
-    } else {
-        U256::ZERO
-    };
-    let needs: Vec<Need> = (!intent.native_in)
-        .then_some(Need {
-            token: token_in,
-            spender: ctx.router,
-            amount: amount_in,
-        })
-        .into_iter()
-        .collect();
-    Ok(Build {
-        main: Call::Router(RouterCall::Swap(swap)),
-        to: ctx.router,
-        value,
-        needs,
-        enforced: Enforced {
-            limit_tick: worst_tick(&q, buy),
-            max_in: Some(amount_in),
-            min_out: Some(amount_out),
-            deadline: bounds.deadline,
+    Ok(Planned {
+        value: if intent.native_in {
+            amount_in
+        } else {
+            U256::ZERO
         },
-        estimated: Estimated {
-            take: Some(q.outcome),
-            expected: None,
-        },
+        ..Planned::of(
+            Call::Router(RouterCall::Swap(swap)),
+            ctx.router,
+            Estimated {
+                take: Some(q.outcome),
+                expected: None,
+            },
+        )
     })
 }
 
-/// The book's `take` (or the clone's): settle bits by funding; the input bounded by the amount in its unit or the
-/// ticks, the output by FOK in its unit or the ticks.
+/// The book's `take` (or the clone's): settle bits by funding; what it enforces, the input bounded by the amount in its
+/// unit or the ticks and the output by FOK in its unit or the ticks, `build` derives from the call.
 fn book_take(
     view: &Overlay<'_>,
     intent: &Intent,
     bounds: &ConfirmedBounds,
     ctx: &BuildContext,
-    shape: TakeShape,
-) -> Result<Build, BuildError> {
-    let (_, fok, side, amount) = shape;
-    let fixed = fixed_of(side, amount);
-    let q = take_quote(view, intent, bounds, fixed, fok)?;
-    let buy = fixed.buy();
+    shape: (bool, Side, Amount),
+) -> Result<Planned, BuildError> {
+    let (fok, side, amount) = shape;
+    let q = take_quote(view, intent, bounds, fixed_of(side, amount), fok)?;
     let params = TakeParams {
         mode: q.params.mode | take_settle(intent),
         ..q.params
@@ -424,62 +450,20 @@ fn book_take(
         list: q.list.clone(),
         p: params,
     };
-    let (main, to) = match intent.via {
-        Some(clone) => (
-            Call::Broker(BrokerCall::Op {
-                op,
-                settlement: None,
-            }),
-            clone,
-        ),
-        None => (Call::Book(BookCall::Op(op)), ctx.book),
-    };
-    let (token_in, _) = take_tokens(view, intent.market, buy)?;
-    let max_in = if buy {
-        if fixed.quote_mode() {
-            q.params.amount
-        } else {
-            q.worst_quote_amount
-        }
-    } else if fixed.quote_mode() {
-        q.worst_base_amount
-    } else {
-        q.params.amount
-    };
-    let min_out = if buy {
-        q.worst_base_amount
-    } else {
-        q.worst_quote_amount
-    };
-    let needs: Vec<Need> = (intent.funding == Funding::BookThenWallet)
-        .then_some(Need {
-            token: token_in,
-            spender: to,
-            amount: max_in,
-        })
-        .into_iter()
-        .collect();
-    Ok(Build {
+    let (main, to) = maker_call(intent, ctx, op)?;
+    Ok(Planned::of(
         main,
         to,
-        value: U256::ZERO,
-        needs,
-        enforced: Enforced {
-            limit_tick: worst_tick(&q, buy),
-            max_in: Some(max_in),
-            min_out: Some(min_out),
-            deadline: None,
-        },
-        estimated: Estimated {
+        Estimated {
             take: Some(q.outcome),
             expected: None,
         },
-    })
+    ))
 }
 
 mod account;
 mod maker;
-use maker::{amend, ladder, limit_order, settle};
+use maker::{amend, ladder, limit_order, maker_call, settle};
 
 #[cfg(test)]
 mod tests;

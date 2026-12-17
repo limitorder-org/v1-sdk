@@ -1,18 +1,19 @@
 //! Checks 3 to 7 of TRANSACTIONS 5 on the main call, row by row of TRANSACTIONS 2's table (BACKEND_API 3.1): the entry
-//! the intent's row allows with the target's names (the clone's `Settlement` included), every parameter decoded and
-//! held to the intent (the market word with the confirmed version's tag, the side, amounts, ticks, mode bits, FOK and
-//! maxLeft, settle flags of the funding, the Settlement of the release), the bounds recomputed from the calldata, the
-//! recipient and the unwrap bit; and what the main pulls from the wallet, for the approvals (check 8). A ladder's
-//! modify is signed only for an intent that names its mask, the mask the calldata's, every index in it the intent's. A
-//! deposit and a withdrawal are checked by `account`.
+//! the intent's row allows with the target's names (the clone's `Settlement` included, `Intent::clone_settlement`),
+//! every parameter decoded and held to the intent (the market word with the confirmed version's tag, the side, amounts,
+//! ticks, mode bits, FOK and maxLeft, settle flags of the funding), the recipient and the unwrap bit; then check 6, the
+//! bounds recomputed from the calldata by `enforce` (what the chain holds of the call, against every bound the user
+//! confirmed as the request reads it), and what the main pulls from the wallet, for the approvals (check 8). A ladder's
+//! modify is signed only for an intent that names its mask, the mask the calldata's, every index in it the intent's.
+//! A deposit and a withdrawal are checked by `account`.
 
 use alloy_primitives::{Address, U256};
 
-use super::bounds::{Fixed, escrow, max_pay, max_sell, rounding, within_limit};
 use super::{Facts, Refusal, UnsignedTx};
 use crate::protocol::batch_word::BatchKind;
-use crate::protocol::calls::{BookCall, BrokerCall, Call, RouterCall, Settlement, Swap};
+use crate::protocol::calls::{BookCall, BrokerCall, Call, RouterCall, Swap};
 use crate::protocol::config_word::ConfigWord;
+use crate::protocol::enforce::{self, Fixed, Mismatch, Spend, Underived};
 use crate::protocol::ids::{Slot, Tick, VersionNo};
 use crate::protocol::intent::{
     Action, Amount, ConfirmedBounds, Exact, Funding, Illegal, Intent, LadderOrder, OrderRef,
@@ -61,11 +62,6 @@ fn take_settle(intent: &Intent) -> u8 {
     }
 }
 
-/// Whether the entry pulls from the wallet at all.
-fn pulls(intent: &Intent) -> bool {
-    intent.funding != Funding::BookOnly
-}
-
 /// The market word: the market's K exactly (TRANSACTIONS 5: K must equal `configOf`'s).
 fn k_of(k: U256, facts: &Facts) -> Result<(), Refusal> {
     expect(k == facts.market.k, "market word")
@@ -85,25 +81,8 @@ fn tag_of(tag: Tag, version: VersionNo, facts: &Facts) -> Result<(), Refusal> {
     }
 }
 
-fn fixed_of(side: Side, amount: Amount) -> Fixed {
-    match (side, amount) {
-        (Side::Buy, Amount::Quantity(x)) => Fixed::BaseOut(x),
-        (Side::Buy, Amount::QuoteOrderQty(q)) => Fixed::QuoteIn(q),
-        (Side::Sell, Amount::Quantity(x)) => Fixed::BaseIn(x),
-        (Side::Sell, Amount::QuoteOrderQty(x)) => Fixed::QuoteOut(x),
-    }
-}
-
-/// The token a side pays: a buy's quote, a sell's base.
-fn pay_token(facts: &Facts, buy: bool) -> Address {
-    if buy {
-        facts.market.quote_address
-    } else {
-        facts.market.base_address
-    }
-}
-
-/// The main call against the intent.
+/// The main call against the intent: its entry and parameters (checks 3 to 5, 7), then its bounds (check 6) and what it
+/// pulls from the wallet (check 8).
 pub(crate) fn main(
     intent: &Intent,
     bounds: &ConfirmedBounds,
@@ -112,25 +91,27 @@ pub(crate) fn main(
     call: &Call,
 ) -> Result<Checked, Refusal> {
     let row = intent.row()?;
-    match (row, intent.action) {
+    let value = match (row, intent.action) {
         (Row::RouterSwap { exact, fok }, Action::Order { side, amount, .. }) => {
-            swap(intent, bounds, facts, call, (exact, fok, side, amount))
+            swap(intent, bounds, facts, call, (exact, fok, side, amount))?
         }
-        (Row::BookTake { fok, .. }, Action::Order { side, amount, .. }) => book_take(
-            intent,
-            bounds,
-            facts,
-            op_of(intent, tx, call, None)?,
-            (fok, side, amount),
-        ),
-        (Row::LimitGtc | Row::LimitMaker, Action::Order { side, amount, .. }) => limit(
-            intent,
-            bounds,
-            facts,
-            op_of(intent, tx, call, None)?,
-            row == Row::LimitMaker,
-            (side, amount),
-        ),
+        (Row::BookTake { fok, .. }, Action::Order { side, amount, .. }) => {
+            let op = op_of(intent, tx, call)?;
+            book_take(intent, bounds, facts, op, (fok, side, amount))?;
+            U256::ZERO
+        }
+        (Row::LimitGtc | Row::LimitMaker, Action::Order { side, amount, .. }) => {
+            let op = op_of(intent, tx, call)?;
+            limit(
+                intent,
+                bounds,
+                facts,
+                op,
+                row == Row::LimitMaker,
+                (side, amount),
+            )?;
+            U256::ZERO
+        }
         (
             Row::Amend,
             Action::Amend {
@@ -138,49 +119,71 @@ pub(crate) fn main(
                 new_tick,
                 new_quantity,
             },
-        ) => amend(
-            intent,
-            bounds,
-            facts,
-            tx,
-            call,
-            (order, new_tick, new_quantity),
-        ),
-        (Row::Settle, Action::Cancel { order }) => settle(intent, facts, tx, call, order, false),
-        (Row::Settle, Action::Claim { order }) => settle(intent, facts, tx, call, order, true),
+        ) => {
+            amend(intent, facts, tx, call, (order, new_tick, new_quantity))?;
+            U256::ZERO
+        }
+        (Row::Settle, Action::Cancel { order }) => {
+            settle(intent, facts, tx, call, order, false)?;
+            U256::ZERO
+        }
+        (Row::Settle, Action::Claim { order }) => {
+            settle(intent, facts, tx, call, order, true)?;
+            U256::ZERO
+        }
         (Row::Ladder, Action::Ladder { slot, orders, mask }) => {
-            ladder(intent, facts, tx, call, (slot, orders, mask))
+            ladder(intent, facts, tx, call, (slot, orders, mask))?;
+            U256::ZERO
         }
         (Row::Deposit, Action::Deposit { token, amount }) => {
-            super::account::deposit(intent, call, (token, amount))
+            super::account::deposit(intent, call, (token, amount))?;
+            U256::ZERO
         }
         (Row::Withdraw, Action::Withdraw { token, amount }) => {
-            super::account::withdraw(intent, call, (token, amount))
+            super::account::withdraw(intent, call, (token, amount))?;
+            U256::ZERO
         }
-        _ => Err(Refusal::Illegal(Illegal { parameter: "type" })),
-    }
+        _ => return Err(Refusal::Illegal(Illegal { parameter: "type" })),
+    };
+    let held = enforce::enforced(call, facts.order_side).map_err(|e| match e {
+        Underived::Arithmetic(_) => Refusal::Bound {
+            which: "arithmetic",
+        },
+        Underived::Form(form) => Refusal::Entry(form),
+        Underived::Side => Refusal::Unverifiable("the order's side"),
+    })?;
+    enforce::compare(&enforce::reads(intent)?, bounds, &held).map_err(|m| match m {
+        Mismatch::Missing(bound) => unconfirmed(bound),
+        Mismatch::Unenforceable(which) | Mismatch::Exceeded(which) => Refusal::Bound { which },
+    })?;
+    Ok(Checked {
+        value,
+        pays: pays(intent, facts, held.spend),
+    })
 }
 
-/// The Settlement a release names (a clone's cancel or claim).
-fn settlement_of(intent: &Intent) -> Settlement {
-    match intent.release.unwrap_or(Release::Book) {
-        Release::Book => Settlement::Internal,
-        Release::Wallet => Settlement::OwnerWallet,
+/// What the main pulls from the wallet, per token address (check 8): what it can spend, when it pulls at all.
+fn pays(intent: &Intent, facts: &Facts, spend: Spend) -> Vec<(Address, U256)> {
+    if !enforce::pulls(intent) {
+        return Vec::new();
     }
+    let each = match spend {
+        Spend::Market { base, quote } => vec![
+            (facts.market.base_address, base),
+            (facts.market.quote_address, quote),
+        ],
+        Spend::Token { token, amount } => vec![(token, amount)],
+    };
+    each.into_iter().filter(|(_, a)| !a.is_zero()).collect()
 }
 
-/// The book operation of a main call to the book (`via` none) or to the clone, with the settlement the clone entry
-/// carries (`settlement`: what the entry must carry, `None` for the entries without one).
-fn op_of<'c>(
-    intent: &Intent,
-    tx: &UnsignedTx,
-    call: &'c Call,
-    settlement: Option<Settlement>,
-) -> Result<&'c MarketOp, Refusal> {
+/// The book operation of a main call to the book (`via` none) or to the clone, the clone's entry with the
+/// `Settlement` the intent and the operation call for.
+fn op_of<'c>(intent: &Intent, tx: &UnsignedTx, call: &'c Call) -> Result<&'c MarketOp, Refusal> {
     match (call, intent.via) {
         (Call::Book(BookCall::Op(op)), None) => Ok(op),
-        (Call::Broker(BrokerCall::Op { op, settlement: s }), Some(via)) if tx.to == via => {
-            expect(*s == settlement, "settlement")?;
+        (Call::Broker(BrokerCall::Op { op, settlement }), Some(via)) if tx.to == via => {
+            expect(*settlement == intent.clone_settlement(op)?, "settlement")?;
             Ok(op)
         }
         (Call::Book(_) | Call::Broker(_), _) => {
@@ -194,14 +197,14 @@ fn op_of<'c>(
 
 type TakeShape = (Exact, bool, Side, Amount);
 
-/// Router `swap` (TRANSACTIONS 2's first row; 5, checks 3-7).
+/// Router `swap` (TRANSACTIONS 2's first row; 5, checks 3-7): its value, a native swap's amountIn.
 fn swap(
     intent: &Intent,
     bounds: &ConfirmedBounds,
     facts: &Facts,
     call: &Call,
     shape: TakeShape,
-) -> Result<Checked, Refusal> {
+) -> Result<U256, Refusal> {
     let (_, fok, side, amount) = shape;
     let s: &Swap = match call {
         Call::Router(RouterCall::Swap(s)) => s,
@@ -213,7 +216,7 @@ fn swap(
             return Err(Refusal::Entry("not a router swap"));
         }
     };
-    let fixed = fixed_of(side, amount);
+    let fixed = Fixed::of(side, amount);
     let buy = side == Side::Buy;
     let c = ConfigWord::decode(s.c);
     let version = bounds.version.ok_or(unconfirmed("version"))?;
@@ -221,20 +224,18 @@ fn swap(
     tag_of(Tag::of_config(s.c), version, facts)?;
     take_word(&s.take, fixed, fok, 0)?;
     expect(s.take.router == 0 && s.take.tag.is_none(), "take word")?;
-    within_limit(&s.list, buy, bounds.limit_tick)?;
-    rounding(fixed, s.take.amount, s.take.max_left, fok, bounds)?;
-    let max_in = bounds.max_in.ok_or(unconfirmed("maxIn"))?;
-    let min_out = bounds.min_out.ok_or(unconfirmed("minOut"))?;
+    // BACKEND_API 3.5: on the router, an exact output's amountOut at least its target, a quote buy's amountIn at most
+    // its quote.
     let (amount_in, amount_out) = (s.amounts.amount_in, s.amounts.amount_out);
     let target_out = match fixed {
         Fixed::BaseOut(x) | Fixed::QuoteOut(x) => x,
         Fixed::BaseIn(_) | Fixed::QuoteIn(_) => U256::ZERO,
     };
     let quote_in_ok = !matches!(fixed, Fixed::QuoteIn(q) if amount_in > q);
-    if amount_in > max_in || amount_out < min_out || amount_out < target_out || !quote_in_ok {
+    if amount_out < target_out || !quote_in_ok {
         return Err(Refusal::Bound { which: "amounts" });
     }
-    dest(intent, bounds, facts, s)?;
+    dest(intent, facts, s)?;
     let native_in = intent.native_in;
     let input = if buy {
         facts.market.quote
@@ -244,18 +245,12 @@ fn swap(
     if native_in && Some(input) != facts.weth {
         return Err(Refusal::Unverifiable("native input"));
     }
-    let value = if native_in { amount_in } else { U256::ZERO };
-    let pays = if native_in {
-        Vec::new()
-    } else {
-        vec![(pay_token(facts, buy), amount_in)]
-    };
-    Ok(Checked { value, pays })
+    Ok(if native_in { amount_in } else { U256::ZERO })
 }
 
-/// Check 7 and the deadline of check 6: the recipient the user (or 0), the unwrap bit as asked (on WETH out), a
-/// deadline in the future and at most the user's.
-fn dest(intent: &Intent, bounds: &ConfirmedBounds, facts: &Facts, s: &Swap) -> Result<(), Refusal> {
+/// Check 7 and the deadline's own check: the recipient the user (or 0), the unwrap bit as asked (on WETH out), a
+/// deadline in the future; check 6 holds it to the user's.
+fn dest(intent: &Intent, facts: &Facts, s: &Swap) -> Result<(), Refusal> {
     if s.dest.recipient != Address::ZERO && s.dest.recipient != intent.from {
         return Err(Refusal::Recipient);
     }
@@ -267,29 +262,24 @@ fn dest(intent: &Intent, bounds: &ConfirmedBounds, facts: &Facts, s: &Swap) -> R
     if s.dest.unwrap != intent.unwrap_out || (s.dest.unwrap && Some(output) != facts.weth) {
         return Err(Refusal::Unwrap);
     }
-    if s.dest.deadline <= facts.now || bounds.deadline.is_some_and(|d| s.dest.deadline > d) {
+    if s.dest.deadline <= facts.now {
         return Err(Refusal::Bound { which: "deadline" });
     }
     Ok(())
 }
 
-/// A take word's side, mode (QUOTE iff the amount is quote, FOK iff fill or kill, the settle bits `settle`).
+/// A take word's side, mode (QUOTE iff the amount is quote, FOK iff fill or kill, the settle bits `settle`), its
+/// amount above 0 (BACKEND_API 3.2: the router reads 0 as all of amountIn) and, without FOK, no maxLeft.
 fn take_word(p: &TakeParams, fixed: Fixed, fok: bool, settle: u8) -> Result<(), Refusal> {
     let buy = matches!(fixed, Fixed::BaseOut(_) | Fixed::QuoteIn(_));
     let quote = matches!(fixed, Fixed::QuoteIn(_) | Fixed::QuoteOut(_));
     expect(p.buy_base == buy, "side")?;
     let want = settle | if quote { mode::QUOTE } else { 0 } | if fok { mode::FOK } else { 0 };
-    expect(p.mode == want, "mode")
-}
-
-/// What a take pulls at most (TRANSACTIONS 2's table, the input side): the amount in the input's unit, or the ticks'
-/// bound at the worst entry.
-fn take_max_in(p: &TakeParams, fixed: Fixed, worst: Tick) -> Result<U256, Refusal> {
-    match fixed {
-        Fixed::QuoteIn(_) | Fixed::BaseIn(_) => Ok(p.amount),
-        Fixed::BaseOut(_) => max_pay(p.amount, worst, p.tag.fee_ppm),
-        Fixed::QuoteOut(_) => max_sell(p.amount, worst, p.tag.fee_ppm),
+    expect(p.mode == want, "mode")?;
+    if p.amount.is_zero() {
+        return Err(Refusal::Bound { which: "A > 0" });
     }
+    expect(fok || p.max_left.is_zero(), "maxLeft")
 }
 
 /// The book's `take` or the clone's (TRANSACTIONS 2's book take rows).
@@ -299,28 +289,15 @@ fn book_take(
     facts: &Facts,
     op: &MarketOp,
     shape: (bool, Side, Amount),
-) -> Result<Checked, Refusal> {
+) -> Result<(), Refusal> {
     let (fok, side, amount) = shape;
-    let MarketOp::Take { k, list, p } = op else {
+    let MarketOp::Take { k, p, .. } = op else {
         return Err(Refusal::Entry("not a take"));
     };
-    let fixed = fixed_of(side, amount);
-    let buy = side == Side::Buy;
     k_of(*k, facts)?;
     tag_of(p.tag, bounds.version.ok_or(unconfirmed("version"))?, facts)?;
-    take_word(p, fixed, fok, take_settle(intent))?;
-    expect(p.router == 0, "take word")?;
-    let worst = within_limit(list, buy, bounds.limit_tick)?;
-    rounding(fixed, p.amount, p.max_left, fok, bounds)?;
-    let pays = if pulls(intent) {
-        vec![(pay_token(facts, buy), take_max_in(p, fixed, worst)?)]
-    } else {
-        Vec::new()
-    };
-    Ok(Checked {
-        value: U256::ZERO,
-        pays,
-    })
+    take_word(p, Fixed::of(side, amount), fok, take_settle(intent))?;
+    expect(p.router == 0, "take word")
 }
 
 /// LIMIT GTC (place, or takeThenRest when it crosses) and LIMIT_MAKER (place): the side, the whole quantity, a rest at
@@ -332,7 +309,7 @@ fn limit(
     op: &MarketOp,
     maker_only: bool,
     order: (Side, Amount),
-) -> Result<Checked, Refusal> {
+) -> Result<(), Refusal> {
     let (side, amount) = order;
     let Amount::Quantity(quantity) = amount else {
         return Err(Refusal::Illegal(Illegal {
@@ -341,56 +318,30 @@ fn limit(
     };
     let limit_tick = bounds.limit_tick.ok_or(unconfirmed("limitTick"))?;
     let is_bid = side == Side::Buy;
-    let token = pay_token(facts, is_bid);
+    let rest_at = |tick: Tick| {
+        if tick == limit_tick {
+            Ok(())
+        } else {
+            Err(Refusal::Bound {
+                which: "rest at limitTick",
+            })
+        }
+    };
     match op {
         MarketOp::Place { k, p } => {
             k_of(*k, facts)?;
             expect(p.is_bid == is_bid, "side")?;
             expect(p.amount == quantity, "amount")?;
-            if p.tick != limit_tick {
-                return Err(Refusal::Bound {
-                    which: "rest at limitTick",
-                });
-            }
-            expect(p.flags & 0x0f == maker_flags(intent), "flags")?;
-            let pays = if pulls(intent) {
-                vec![(token, escrow(quantity, limit_tick, is_bid)?)]
-            } else {
-                Vec::new()
-            };
-            Ok(Checked {
-                value: U256::ZERO,
-                pays,
-            })
+            rest_at(p.tick)?;
+            expect(p.flags & 0x0f == maker_flags(intent), "flags")
         }
-        MarketOp::TakeThenRest { k, list, p } if !maker_only => {
+        MarketOp::TakeThenRest { k, p, .. } if !maker_only => {
             k_of(*k, facts)?;
             tag_of(p.tag, bounds.version.ok_or(unconfirmed("version"))?, facts)?;
             expect(p.buy_base == is_bid, "side")?;
             expect(p.amount == quantity, "amount")?;
-            if p.limit_tick != limit_tick {
-                return Err(Refusal::Bound {
-                    which: "rest at limitTick",
-                });
-            }
-            expect(p.mode & !0x70 == take_settle(intent), "mode")?;
-            within_limit(list, is_bid, Some(limit_tick))?;
-            // The fills at the limit and the rest's escrow together: below 2^256 − 1 by far.
-            let max_in = if is_bid {
-                max_pay(quantity, limit_tick, p.tag.fee_ppm)?.saturating_add(U256::from(1u8))
-            } else {
-                quantity
-            };
-            // A u256 below 2^256 − 1 by far: the fills and the rest of an amount below 2^112.
-            let pays = if pulls(intent) {
-                vec![(token, max_in)]
-            } else {
-                Vec::new()
-            };
-            Ok(Checked {
-                value: U256::ZERO,
-                pays,
-            })
+            rest_at(p.limit_tick)?;
+            expect(p.mode & !0x70 == take_settle(intent), "mode")
         }
         MarketOp::TakeThenRest { .. }
         | MarketOp::Take { .. }
@@ -402,16 +353,15 @@ fn limit(
 }
 
 /// Amend (book `modify`, clone `amend`; a batch sub-order's manageBatchSubs modify of its index): the order's position
-/// or index, the new tick and amount, its version current, the flags of the funding, the whole new escrow at most the
-/// confirmed maxIn. The escrow's side is the order's, read on chain (`Facts::order_side`).
+/// or index, the new tick and amount, its version current, the flags of the funding. The side is the order's, read on
+/// chain (`Facts::order_side`), which its whole new escrow is held to (check 6).
 fn amend(
     intent: &Intent,
-    bounds: &ConfirmedBounds,
     facts: &Facts,
     tx: &UnsignedTx,
     call: &Call,
     change: (OrderRef, Tick, U256),
-) -> Result<Checked, Refusal> {
+) -> Result<(), Refusal> {
     let (order, new_tick, new_quantity) = change;
     let is_bid = facts
         .order_side
@@ -419,7 +369,7 @@ fn amend(
     let current = facts.market.current;
     match order {
         OrderRef::Pool { version, pos } => {
-            let MarketOp::Modify { k, p } = op_of(intent, tx, call, None)? else {
+            let MarketOp::Modify { k, p } = op_of(intent, tx, call)? else {
                 return Err(Refusal::Entry("not a modify"));
             };
             k_of(*k, facts)?;
@@ -428,15 +378,14 @@ fn amend(
                 p.pos == pos && p.new_tick == new_tick && p.new_amount == new_quantity,
                 "order",
             )?;
-            expect(p.flags == maker_flags(intent), "flags")?;
+            expect(p.flags == maker_flags(intent), "flags")
         }
         OrderRef::Batch {
             version,
             slot,
             index,
         } => {
-            let settlement = intent.via.map(|_| settlement_of(intent));
-            let MarketOp::Batch { k, p, amounts } = op_of(intent, tx, call, settlement)? else {
+            let MarketOp::Batch { k, p, amounts } = op_of(intent, tx, call)? else {
                 return Err(Refusal::Entry("not a manageBatchSubs"));
             };
             k_of(*k, facts)?;
@@ -458,25 +407,9 @@ fn amend(
                 amounts,
                 &one,
                 1u8.checked_shl(u32::from(index)).unwrap_or(0),
-            )?;
+            )
         }
     }
-    let whole = escrow(new_quantity, new_tick, is_bid)?;
-    let max_in = bounds.max_in.ok_or(unconfirmed("maxIn"))?;
-    if whole > max_in {
-        return Err(Refusal::Bound {
-            which: "the whole new escrow",
-        });
-    }
-    let pays = if pulls(intent) {
-        vec![(pay_token(facts, is_bid), whole)]
-    } else {
-        Vec::new()
-    };
-    Ok(Checked {
-        value: U256::ZERO,
-        pays,
-    })
 }
 
 /// Whether a batch params word and its amounts name exactly `orders` (index, order) under `mask`: each named index its
@@ -513,23 +446,22 @@ fn settle(
     call: &Call,
     order: OrderRef,
     claim: bool,
-) -> Result<Checked, Refusal> {
-    let settlement = intent.via.map(|_| settlement_of(intent));
+) -> Result<(), Refusal> {
     let flags = match (intent.via, intent.release.unwrap_or(Release::Book)) {
         (None, Release::Wallet) => 0x02,
         (None, Release::Book) | (Some(_), _) => 0,
     };
-    let op = op_of(intent, tx, call, settlement)?;
+    let op = op_of(intent, tx, call)?;
     match (order, op) {
         (OrderRef::Pool { version, pos }, MarketOp::Cancel { k, p }) if !claim => {
             k_of(*k, facts)?;
             tag_of(p.tag, version, facts)?;
-            expect(p.pos == pos && p.flags == flags, "order")?;
+            expect(p.pos == pos && p.flags == flags, "order")
         }
         (OrderRef::Pool { version, pos }, MarketOp::Claim { k, p }) if claim => {
             k_of(*k, facts)?;
             tag_of(p.tag, version, facts)?;
-            expect(p.pos == pos && p.flags == flags, "order")?;
+            expect(p.pos == pos && p.flags == flags, "order")
         }
         (
             OrderRef::Batch {
@@ -553,14 +485,10 @@ fn settle(
                 p.kind == kind && p.slot == slot && p.flags == flags,
                 "batch",
             )?;
-            named_exactly(p, amounts, &[], mask)?;
+            named_exactly(p, amounts, &[], mask)
         }
-        _ => return Err(Refusal::Entry("not the cancel or claim of the order")),
+        _ => Err(Refusal::Entry("not the cancel or claim of the order")),
     }
-    Ok(Checked {
-        value: U256::ZERO,
-        pays: Vec::new(),
-    })
 }
 
 /// A ladder (TRANSACTIONS 5, check 5): the intent's slot; a post or a replace naming exactly the intent's orders; a
@@ -572,10 +500,9 @@ fn ladder(
     tx: &UnsignedTx,
     call: &Call,
     next: (Slot, [Option<LadderOrder>; 4], Option<u8>),
-) -> Result<Checked, Refusal> {
+) -> Result<(), Refusal> {
     let (slot, orders, intent_mask) = next;
-    let settlement = intent.via.map(|_| settlement_of(intent));
-    let MarketOp::Batch { k, p, amounts } = op_of(intent, tx, call, settlement)? else {
+    let MarketOp::Batch { k, p, amounts } = op_of(intent, tx, call)? else {
         return Err(Refusal::Entry("not a manageBatchSubs"));
     };
     k_of(*k, facts)?;
@@ -585,14 +512,13 @@ fn ladder(
         .zip(orders)
         .filter_map(|(i, o)| o.map(|o| (i, o)))
         .collect();
-    let rested: Vec<(u8, LadderOrder)> = match p.kind {
+    match p.kind {
         BatchKind::Post | BatchKind::Replace => {
             expect(p.kind == BatchKind::Replace || p.tag.is_none(), "tag")?;
             if p.kind == BatchKind::Replace {
                 expect(p.tag == facts.market.current, "tag")?;
             }
-            named_exactly(p, amounts, &named, 0)?;
-            named
+            named_exactly(p, amounts, &named, 0)
         }
         BatchKind::Modify => {
             let mask =
@@ -606,42 +532,15 @@ fn ladder(
                 u32::try_from(masked.len()).unwrap_or(0) == mask.count_ones(),
                 "a modify cannot empty an order",
             )?;
-            named_exactly(p, amounts, &masked, mask)?;
-            masked
+            named_exactly(p, amounts, &masked, mask)
         }
         BatchKind::Cancel if named.is_empty() => {
             expect(p.tag == facts.market.current, "tag")?;
             let live = facts
                 .live_mask
                 .ok_or(Refusal::Unverifiable("the slot's live sub-orders"))?;
-            named_exactly(p, amounts, &[], live)?;
-            Vec::new()
+            named_exactly(p, amounts, &[], live)
         }
-        BatchKind::Cancel | BatchKind::Claim => {
-            return Err(Refusal::Entry("not a ladder operation"));
-        }
-    };
-    let (mut base, mut quote) = (U256::ZERO, U256::ZERO);
-    for (_, o) in &rested {
-        let e = escrow(o.amount, o.tick, o.is_bid)?;
-        let total = if o.is_bid { &mut quote } else { &mut base };
-        *total = total
-            .checked_add(e)
-            .ok_or(Refusal::Bound { which: "escrow" })?;
+        BatchKind::Cancel | BatchKind::Claim => Err(Refusal::Entry("not a ladder operation")),
     }
-    let mut pays = Vec::new();
-    if pulls(intent) {
-        for (token, amount) in [
-            (facts.market.base_address, base),
-            (facts.market.quote_address, quote),
-        ] {
-            if !amount.is_zero() {
-                pays.push((token, amount));
-            }
-        }
-    }
-    Ok(Checked {
-        value: U256::ZERO,
-        pays,
-    })
 }

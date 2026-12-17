@@ -183,9 +183,7 @@ fn an_amend() {
         max_in: Some(u(4_689_339)),
         ..bounds
     };
-    let refused = Err(Refusal::Bound {
-        which: "the whole new escrow",
-    });
+    let refused = Err(Refusal::Bound { which: "maxIn" });
     assert_eq!(
         verify_response(&amend_intent(order), &tight, &sided, &main),
         refused

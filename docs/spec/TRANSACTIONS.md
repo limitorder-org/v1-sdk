@@ -15,21 +15,41 @@ A build request carries the user's intent: the market, side, order type, amounts
   - `book_only`: the user's book account only. The transaction reverts if the account is short at inclusion;
   - `book_then_wallet`: the book account first, then the wallet for what it lacks.
 - **Hard constraints**:
-  - `limitTick` (or `price`): the worst price, every list entry's tick within it. Required on every take and every
-    LIMIT;
-  - `maxIn`: the most of the input token spent. Required on router builds;
-  - `minOut`: the least of the output token received. Required on router builds;
-  - `deadline`: unix seconds after which the transaction must not run. Optional, router builds only;
+  - `limitTick` (or `price`): the worst price, every list entry's tick within it, and an order's own price;
+  - `maxIn`: the most of the input token spent, from every source the funding allows: the wallet and the book account
+    alike, so `book_only` too. It holds whether or not the build needs an approval (4);
+  - `minOut`: the least of the output token received;
+  - `deadline`: unix seconds after which the transaction must not run;
   - the rounding the user accepts, `maxExtraOut`, `maxUnspent` or `maxUnsold`, where BACKEND_API 3.5 requires one: the
     orders' `q` is not in the calldata, so the SDK cannot judge a list's rounding on its own.
 
   The user confirms these as absolute values after seeing a quote (BACKEND_API 3.5). The SDK keeps them and checks the
   calldata against them (5). A relative setting such as `slippageBps` only suggests them in a quote and never reaches a
-  build. A take build without them answers a preview, with no transactions.
+  build.
+
+**The bounds each request reads.** "Required": a build without it answers a preview, with no transactions. "Optional":
+held when given. "—": the request does not read it, and a build that is given it is refused with `unenforceable`,
+naming it, never built as if it were not given.
+
+| Request (BACKEND_API 3.1, 3.6) | `limitTick` | `maxIn` | `minOut` | `deadline` | Rounding |
+| --- | --- | --- | --- | --- | --- |
+| MARKET or LIMIT with IOC or FOK, `funding = wallet` (router `swap`) | required | required | required | optional | the one BACKEND_API 3.5 names for the request: required; the other two: — |
+| MARKET or LIMIT with IOC or FOK, book funding (book `take`) | required | optional | optional | — | as the router's |
+| LIMIT GTC, LIMIT_MAKER | required: the order's price | optional | — | — | — |
+| amend | —: its `tick` is its price | required | — | — | — |
+| cancel, claim | — | — | — | — | — |
+| ladder | — | —: its orders escrow each token on its own (2) | — | — | — |
+| deposit | — | optional | — | — | — |
+| withdrawal | — | — | — | — | — |
+
+`version` is no constraint on what the chain does: it names the version a take fills (BACKEND_API 3.4), so every take and a
+LIMIT GTC that crosses at the view require it, and a request that takes nothing does not read it.
 
 A hard constraint is met only by a bound **the chain enforces** at inclusion (2). The builder picks, among the entries
-section 2 allows for the intent, one that enforces every constraint given. When none does, it refuses the build with
-`unenforceable`, naming the constraint. An estimate (fills, average price, simulation) never stands in for a
+section 2 allows for the intent, one that enforces every constraint given, and holds each to what section 2 derives
+from the calldata it builds: the most it can spend within `maxIn`, the least it receives at or above `minOut`, every
+tick within `limitTick`. When no entry does, it refuses the build with `unenforceable`, naming the constraint, even when
+the difference is one unit of the token. An estimate (fills, average price, simulation) never stands in for a
 constraint.
 
 A build response keeps two things apart:
@@ -64,13 +84,13 @@ bounds above.
 | --- | --- | --- | --- | --- | --- | --- |
 | MARKET or LIMIT with IOC or FOK, `funding = wallet` | router `swap`, one take (no permit entry in v1, 4) | the router's (WALLET \| CALLBACK) | `amountIn` (`HopOverspent`); native ETH in: `msg.value = amountIn` exactly, the unspent part sent back | `amountOut` (`InsufficientOutput`), on the amount the book sent | the deadline in `dest` (`Expired`) | the recipient's net receipt of an output token that takes a fee on transfer |
 | the same, over several markets or through an intermediate token: thick SDKs only, the backend builds none in v1 (BACKEND_API 3.3) | router `swapRoute` | as `swap` | as `swap` | as `swap` | as `swap` | as `swap` |
-| MARKET or LIMIT with IOC or FOK, `funding = book_only` | book `take` | none: the account alone | the amount in the input's unit, or ticks | FOK in the output's unit, or ticks | none | the fills |
+| MARKET or LIMIT with IOC or FOK, `funding = book_only` | book `take` | none: the account alone | the amount in the input's unit, or ticks | FOK in the output's unit, or ticks; with IOC, 0 | none | the fills |
 | the same, `book_then_wallet` | book `take` | AUTO | as `book_only` | as `book_only` | none | how much comes from the wallet |
 | LIMIT GTC that crosses at `asOfBlock` (3, "Crossing") | book `takeThenRest` | none, AUTO or WALLET by `funding` | a sell: `amount` base. A buy: at most `ceil(A × P(limitTick)) + ceil(A × P(limitTick) × f) + 1`, `f` the fee rate: the fills F at the limit or better and a rest of at most A − F together | none: what does not fill rests | none | how much fills |
 | LIMIT GTC that does not cross; LIMIT_MAKER (GTC only) | book `place` | as above | its escrow: an ask's stored amount of base, a bid's `quoteUp(stored, tick)` | none | none | that it rests uncrossed (3) |
 | amend | book `modify` | as above | the **whole new escrow**: an ask's `stored` base, a bid's `quoteUp(stored, newTick)` | none | none | the net payment: the refund is of what is still open at inclusion, and fills before then can shrink it to 0 (core `OloBookOrders`, `_modifyOp`) |
 | cancel, claim | book `cancel`, `claim` | none (into the book account) or WALLET (to the wallet) | nothing is paid | none | none | the amounts: they depend on fills before inclusion |
-| ladder | book `manageBatchSubs` | as LIMIT | the sum of the new escrows, each whole as for amend | none | none | the net payment |
+| ladder | book `manageBatchSubs` | as LIMIT | none as one amount: each token's new escrows, each whole as for amend, which the approvals name per token (4) | none | none | the net payment |
 | several operations (not in v1): takes first, then orders | book `multicall`, its TAKE ops before its other ops | as LIMIT | each TAKE op as the `take` or `takeThenRest` it runs, plus the PLACE escrows, plus the MODIFY escrows each whole, plus the DEPOSITs | each TAKE op as the `take` or `takeThenRest` it runs | none | the net payment: what a CLAIM or CANCEL releases pays for an earlier TAKE |
 
 **Through a Broker clone.** A clone is the maker, so its owner's intents go to the clone's own entries. They are not
@@ -94,7 +114,11 @@ the book's names, and some take a `Settlement` (IBroker):
   (`SettleFlagRejected`). So `funding = book_only` is no flag, and `book_then_wallet` is AUTO: the clone's account
   first, then the owner's wallet through the clone. `wallet` alone is not available.
 - **Payouts.** A take's output stays in the clone's account. A claim's or cancel's release, a batch cancel's or claim's
-  included, goes by `Settlement`: `Internal` into the clone's account, `OwnerWallet` to the owner.
+  included, goes by `Settlement`: `Internal` into the clone's account, `OwnerWallet` to the owner. Every other
+  operation settles `Internal`: `place`, `amend`, `take` and `takeThenRest` take no `Settlement`, and the clone settles
+  a batch post, replace or modify `Internal` whatever `manageBatch` names (Broker `_exec`). So those are built with
+  `Internal`, and a request through a clone that asks for the release to go to the wallet for one of them is refused
+  (`-1100`, `release`): the chain would put it in the clone's account.
 - **Bounds.** As the book entry each wraps. There is no deadline, except `relayBulk`'s signed `deadline`.
 
 **Deposits and withdrawals.** A request that moves a token between the wallet and its book account is one entry:
@@ -149,6 +173,10 @@ backend's token list flags tokens known to take a fee. A hard `minOut` on a flag
     its own price while lower asks rest, and IS STATE.md 5's crossing classes mark it.
 - **Position.** A `place` lands at the build's `pos` or one of the next `probes` positions (at most 15), and reverts
   (`SlotBusy`) when all are busy by then.
+- **Nothing to claim.** The book reverts a claim that pays nothing (`NothingToClaim`): a pool order's claim when it has
+  no unclaimed fill, a batch claim when no sub-order of its slot has one, since the book claims a slot's every filled
+  sub-order at once (core `OloBookBatches`). A claim with nothing to claim at the view is refused (`-2011`, BACKEND_API
+  1.5).
 - **Simulation.** An `eth_call` at `asOfBlock`, with the user as `from`. A success says that this calldata would have
   run at that block, nothing more.
 
@@ -183,8 +211,8 @@ backend's token list flags tokens known to take a fee. A hard `minOut` on a flag
 A thin SDK (BackendSource) checks every transaction the backend returns against the user's own intent, held locally,
 before it signs. A failed check refuses to sign. The check uses the SDK's own configuration (chain id, contract
 addresses, the token list) and the bounds the user confirmed (1, BACKEND_API 3.5), never values from the response. The
-contracts `/v1/info` lists (BACKEND_API 1.1) are for writing that configuration once; a check never reads them. With no
-confirmed bounds for a take, it does not sign. A form its checks do not know is refused too; the backend sends each
+contracts `/v1/info` lists (BACKEND_API 1.1) are for writing that configuration once; a check never reads them. Without a
+bound its request requires (1), it does not sign. A form its checks do not know is refused too; the backend sends each
 SDK only the forms its version checks (BACKEND_API 1.1).
 
 **Facts read on the chain.** What the configuration does not hold, the SDK reads on its own RPC provider:
@@ -251,7 +279,8 @@ twice what the user allowed. The checks:
    - the market word names the request's market, with the tag of the `version` the user confirmed (BACKEND_API 3.4, 3.5);
    - side, amounts, ticks within the limit, the mode bits, FOK and `maxLeft`;
    - settle flags matching `funding`;
-   - a `Settlement` matching where the user asked the release to go;
+   - a `Settlement`: a cancel's or a claim's (a batch's included) where the user asked the release to go, and
+     `Internal` for every other operation (2, "Through a Broker clone");
    - a deposit's or a withdrawal's `token` the intent's, and its `amount` exactly the intent's;
    - a ladder's: its intent is the slot's whole new content, up to four sub-orders by index, each a side, a tick and
      an amount, or none. A `post` or a `replace` names exactly those orders. A `modify` is signed only when the intent
@@ -261,16 +290,20 @@ twice what the user allowed. The checks:
 
    The same check would run on every operation nested in a call, a `multicall`'s ops or a clone's `runBulk`
    operations; v1 signs neither (4, and 2's "Not built in v1"), so no call it signs nests one.
-6. **Bounds.** Recomputed from the calldata, every check of BACKEND_API 3.5's table holds against the confirmed bounds:
+6. **Bounds.** Recomputed from the calldata and the facts above, as the builder derives them (1, 2), every check of
+   BACKEND_API 3.5's table holds against the confirmed bounds:
    - every list entry's tick within `limitTick`, and a rest at `limitTick`;
-   - `amountIn ≤ maxIn` and `amountOut ≥ minOut` on a router call, and `amountOut ≥` the target of an exact-out
-     request;
+   - the most the main can spend, from the wallet and the book account alike, `≤ maxIn`: a router call's `amountIn`;
+     a book take's amount in the input's unit or the ticks' bound; a `takeThenRest`'s or an order's bound of 2; a
+     modify's whole new escrow; a deposit's `amount`;
+   - the least it receives `≥ minOut`: a router call's `amountOut`, a book take's FOK in the output's unit or the
+     ticks' bound; and on a router call `amountOut ≥` the target of an exact-out request;
    - the encoded amount `A > 0`, and `A` and FOK's `maxLeft` within the confirmed rounding: `maxExtraOut`,
      `maxUnspent` or `maxUnsold`, as the request's row says;
-   - a modify's whole new escrow `≤ maxIn`;
    - the deadline in the future and at most the user's.
 
-   A bound the user did not confirm, or a check the SDK cannot make from the calldata, means it does not sign.
+   A bound the request requires (1) that the user did not confirm, a bound the user confirmed that the request does
+   not read (1, "—"), or a check the SDK cannot make from the calldata, means it does not sign.
 7. **Recipient.** A router call's recipient is the user (or 0, which is the sender), and its unwrap bit is as the user
    asked. A withdrawal names no recipient: its entry pays the wallet itself, the book's `withdraw` `msg.sender`,
    which check 1 holds to `from`, and the clone's its `owner()`, which check 2 holds to `from`.

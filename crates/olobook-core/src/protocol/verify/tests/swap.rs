@@ -150,7 +150,7 @@ fn a_swaps_take_bounds() {
 }
 
 /// Spec: TRANSACTIONS 5 (check 6: amountIn ≤ maxIn, amountOut ≥ minOut and ≥ X, the deadline in the future and at most
-/// the user's; a bound the user did not confirm means no signature)
+/// the user's; a bound the user did not confirm means no signature), 1 (each refused by the bound's name)
 #[test]
 fn a_swaps_router_bounds() {
     let much = Amounts {
@@ -162,7 +162,7 @@ fn a_swaps_router_bounds() {
             amounts: much,
             ..recipe_swap()
         }),
-        bound("amounts")
+        bound("maxIn")
     );
     let short = Amounts {
         amount_in: u(2_700_000),
@@ -352,7 +352,7 @@ fn a_book_take_then_wallet() {
     let need = u(2_627_283);
     let ok = check(
         &then,
-        &take_bounds(),
+        &book_bounds(),
         &[approve(QUOTE, BOOK, need), main.clone()],
     )
     .unwrap();
@@ -366,7 +366,7 @@ fn a_book_take_then_wallet() {
     );
     let over = check(
         &then,
-        &take_bounds(),
+        &book_bounds(),
         &[approve(QUOTE, BOOK, need + u(1)), main],
     );
     assert_eq!(over, Err(Refusal::Approval("amount")));
@@ -375,7 +375,7 @@ fn a_book_take_then_wallet() {
         BOOK,
         &take_call(book_take(mode::FOK | mode::WALLET)),
     );
-    assert_eq!(check(&then, &take_bounds(), &[wallet_bits]), param("mode"));
+    assert_eq!(check(&then, &book_bounds(), &[wallet_bits]), param("mode"));
 }
 
 /// Spec: TRANSACTIONS 5 (check 5: a book_only take carries no settle flag, its version's tag; check 8: no approval
@@ -384,10 +384,10 @@ fn a_book_take_then_wallet() {
 fn a_book_only_take() {
     let only = intent(buy_quantity(1_111_000), Funding::BookOnly);
     let main = tx(TxKind::Main, BOOK, &take_call(book_take(mode::FOK)));
-    assert!(check(&only, &take_bounds(), std::slice::from_ref(&main)).is_ok());
+    assert!(check(&only, &book_bounds(), std::slice::from_ref(&main)).is_ok());
     let approved = check(
         &only,
-        &take_bounds(),
+        &book_bounds(),
         &[approve(QUOTE, BOOK, u(2_627_283)), main],
     );
     assert!(matches!(approved, Err(Refusal::Approval(_))));
@@ -401,7 +401,7 @@ fn a_book_only_take() {
     assert_eq!(
         check(
             &only,
-            &take_bounds(),
+            &book_bounds(),
             &[tx(TxKind::Main, BOOK, &take_call(old))]
         ),
         param("version")
@@ -490,26 +490,6 @@ fn a_clones_entries_the_checks_do_not_know_are_refused() {
         check(&clone, &take_bounds(), &[series]),
         Err(Refusal::Decode { index: 0, .. })
     ));
-}
-
-/// Spec: TRANSACTIONS 5 (check 6: a base sell's A within the confirmed rounding, BACKEND_API 3.5's table: `A ≤ X` and
-/// `X − A ≤ maxUnsold`)
-#[test]
-fn a_base_sell_never_sells_more_than_its_quantity() {
-    use crate::protocol::verify::bounds::{Fixed as Asked, rounding};
-    let bounds = ConfirmedBounds {
-        max_unsold: Some(u(10_000)),
-        ..ConfirmedBounds::default()
-    };
-    let x = u(1_000_000);
-    let sell = |a: U256| rounding(Asked::BaseIn(x), a, U256::ZERO, false, &bounds);
-    assert_eq!(sell(x), Ok(()));
-    assert_eq!(sell(u(990_000)), Ok(()));
-    assert_eq!(
-        sell(u(1_000_001)),
-        Err(Refusal::Bound { which: "rounding" })
-    );
-    assert_eq!(sell(u(989_999)), Err(Refusal::Bound { which: "rounding" }));
 }
 
 /// Spec: TRANSACTIONS 5 (check 7: a router call's unwrap bit as the user asked, and set only on WETH out)

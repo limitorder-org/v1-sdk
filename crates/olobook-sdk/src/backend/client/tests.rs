@@ -94,6 +94,74 @@ fn a_cancel_body_names_its_release() {
     assert_eq!(body["release"], json!("OwnerWallet"));
 }
 
+/// Spec: BACKEND_API 3.6 (every body carries every bound of 3.5 the user confirmed, `limitTick`, `maxIn`, `minOut`,
+/// `maxExtraOut`, `maxUnspent`, `maxUnsold` and `deadline`, which the build holds or refuses: an amend's, a cancel's and
+/// a claim's `version` is the order's), 1.1 (a body without a bound the user did not give is as before); TRANSACTIONS 1
+/// (a bound a request does not read is refused, never dropped)
+#[test]
+fn every_body_names_the_bounds_the_user_confirmed() {
+    let order = OrderRef::Pool {
+        version: VersionNo(1),
+        pos: Pos(9),
+    };
+    let token = address!("00000000000000000000000000000000000000bb");
+    let amount = U256::from(1_000u64);
+    let actions = [
+        Action::Amend {
+            order,
+            new_tick: Tick(4_200),
+            new_quantity: amount,
+        },
+        Action::Cancel { order },
+        Action::Claim { order },
+        Action::Ladder {
+            slot: olobook_core::protocol::ids::Slot(3),
+            orders: [None; 4],
+            mask: None,
+        },
+        Action::Deposit { token, amount },
+        Action::Withdraw { token, amount },
+    ];
+    let given = ConfirmedBounds {
+        limit_tick: Some(Tick(4_100)),
+        version: Some(VersionNo(7)),
+        max_in: Some(U256::from(5u64)),
+        min_out: Some(U256::from(6u64)),
+        max_extra_out: Some(U256::from(7u64)),
+        max_unspent: Some(U256::from(8u64)),
+        max_unsold: Some(U256::from(9u64)),
+        deadline: Some(1_100),
+    };
+    for action in actions {
+        let i = intent(action, Funding::Wallet);
+        let (_, body) = build_request(&i, &given);
+        for (name, value) in [
+            ("limitTick", json!(4_100)),
+            ("maxIn", json!("5")),
+            ("minOut", json!("6")),
+            ("maxExtraOut", json!("7")),
+            ("maxUnspent", json!("8")),
+            ("maxUnsold", json!("9")),
+            ("deadline", json!(1_100)),
+        ] {
+            assert_eq!(body[name], value, "{action:?} {name}");
+        }
+        // The confirmed version is a take's: these bodies' `version`, where they have one, is the order's.
+        assert_ne!(body.get("version"), Some(&json!(7)), "{action:?}");
+        let (_, plain) = build_request(&i, &ConfirmedBounds::default());
+        for name in [
+            "limitTick",
+            "minOut",
+            "maxExtraOut",
+            "maxUnspent",
+            "maxUnsold",
+            "deadline",
+        ] {
+            assert_eq!(plain.get(name), None, "{action:?} {name}");
+        }
+    }
+}
+
 /// Spec: TRANSACTIONS 2 (native ETH in: msg.value = amountIn; WETH out unwrapped on request), 5 (checks 3 and 7: the
 /// value and the unwrap bit as the user asked); BACKEND_API 3.6 (`nativeIn`, `unwrapOut` on a router swap's build)
 #[test]

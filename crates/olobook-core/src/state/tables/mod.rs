@@ -1,10 +1,12 @@
 //! The current-state tables (SCHEMA.md 3, and `wallet_hourly`, 4.5) as the state's second form (STATE.md 1): the
-//! rows each entity is (images), the whole state as rows (`to_rows`) and back (STATE.md 7, `from_rows`).
+//! rows each entity is (images), the whole state as rows (`to_rows`) and back (STATE.md 7, `from_rows`), and a single
+//! order row as its record (`pool_record`, `batch_record`), for a reader of rows the state no longer holds.
 
 pub(crate) mod images;
 mod load;
 pub mod rows;
 
+pub use images::{batch_record, pool_record};
 pub use load::{LoadError, StateRows};
 
 /// A row the state's blocks wrote (SCHEMA.md 6, steps 3 to 5): its table, the encoding of its primary key and its

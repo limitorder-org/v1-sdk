@@ -689,8 +689,10 @@ fn assemble(
     })
 }
 
-/// The worst amounts a take of `amount` with FOK's `max_left` can do on a list
-/// whose worst entry bound is `bound`, the derived bounds TRANSACTIONS 2 calls enforced by the ticks.
+/// The worst amounts a take of `amount` with FOK's `max_left` can do on a list whose worst entry bound is `bound`, the
+/// derived bounds TRANSACTIONS 2 calls enforced by the ticks: (quote, base), a buy's quote paid at most and base
+/// received at least, a sell's quote received at least and base paid at most. They are what the builder and the checks
+/// before signing hold a take to (`protocol::enforce`), here for a quote's suggested bounds (BACKEND_API 3.4).
 pub fn worst_of(
     buy: bool,
     quote_mode: bool,
@@ -699,54 +701,9 @@ pub fn worst_of(
     bound: Tick,
     fee_ppm: u32,
 ) -> Result<(U256, U256), EngineError> {
-    let bound = if buy {
-        bound.min(MAX_TICK)
-    } else {
-        bound
-            .max(crate::protocol::grid::MIN_MAKER_TICK)
-            .min(MAX_TICK)
-    };
-    let p = price_num(bound)?;
-    let ppm = BigUint::from(1_000_000u64);
-    let fee = BigUint::from(fee_ppm);
-    let den = price_den();
-    // The least a FOK take does: 0 when maxLeft covers all of it.
-    let least = big(amount.saturating_sub(max_left));
-    Ok(match (quote_mode, buy) {
-        (false, true) => {
-            let q_num = num::mul(&big(amount), &p)?;
-            let quote = num::ceil_div(&q_num, &den)?;
-            let fee_amount = num::ceil_div(&num::mul(&q_num, &fee)?, &num::mul(&den, &ppm)?)?;
-            (
-                num::to_u256(&num::add(&quote, &fee_amount)?)?,
-                num::to_u256(&least)?,
-            )
-        }
-        (false, false) => {
-            let n0 = num::div(&num::mul(&least, &p)?, &den)?;
-            let fee_amount = num::ceil_div(&num::mul(&num::add(&n0, &num::one())?, &fee)?, &ppm)?;
-            (num::to_u256(&num::sub_or_zero(&n0, &fee_amount))?, amount)
-        }
-        (true, true) => {
-            let paid = big(amount
-                // The least a FOK quote buy pays, less its two roundings: 0 when maxLeft covers all of it.
-                .saturating_sub(max_left)
-                .saturating_sub(U256::from(2u8)));
-            let top = num::mul(&num::mul(&paid, &ppm)?, &den)?;
-            (
-                amount,
-                num::to_u256(&num::div(&top, &num::mul(&num::add(&ppm, &fee)?, &p)?)?)?,
-            )
-        }
-        (true, false) => {
-            let rest = num::sub_or_zero(&ppm, &fee).max(num::one());
-            let top = num::mul(&num::mul(&big(amount), &ppm)?, &den)?;
-            (
-                num::to_u256(&least)?,
-                num::to_u256(&num::div(&top, &num::mul(&rest, &p)?)?)?,
-            )
-        }
-    })
+    let (pay, receive) =
+        crate::protocol::enforce::take_bounds(buy, quote_mode, amount, max_left, bound, fee_ppm)?;
+    Ok(if buy { (pay, receive) } else { (receive, pay) })
 }
 
 #[cfg(test)]

@@ -1,11 +1,15 @@
 //! A user's intent and the bounds the user confirmed (TRANSACTIONS 1; BACKEND_API 3.1, 3.2, 3.5, 3.6): what the
 //! engine builds from (`engine::build`) and what a thin SDK checks calldata against (`protocol::verify`), held by the
 //! SDK and never taken from a response. [`Intent::row`] is BACKEND_API 3.1's table of legal requests: the entry family
-//! each row allows, every other combination refused naming the parameter.
+//! each row allows, every other combination refused naming the parameter. Through a Broker clone, the `Settlement` an
+//! operation carries is the release's for a cancel or a claim and `Internal` for any other (TRANSACTIONS 2, "Payouts").
 
 use alloy_primitives::{Address, U256};
 
+use crate::protocol::batch_word::BatchKind;
+use crate::protocol::calls::Settlement;
 use crate::protocol::ids::{MarketId, Pos, Slot, Tick, VersionNo};
+use crate::protocol::market_op::MarketOp;
 
 /// A take's or an order's side.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -335,6 +339,36 @@ impl Intent {
                 })
             }
         }
+    }
+}
+
+impl Intent {
+    /// The `Settlement` the clone's entry of `op` carries (TRANSACTIONS 2, "Through a Broker clone", "Payouts"): none
+    /// without a clone, or for a `place`, an `amend`, a `take` or a `takeThenRest`, which take none; for a cancel or a
+    /// claim, a batch's included, where the release asks; `Internal` for a batch post, replace or modify, which the
+    /// clone settles `Internal` whatever it is named (Broker `_exec`). Through a clone, a request that asks for its
+    /// release to go to the wallet for any operation but a cancel or a claim is refused: the chain would keep it in the
+    /// clone's account.
+    pub(crate) fn clone_settlement(&self, op: &MarketOp) -> Result<Option<Settlement>, Illegal> {
+        if self.via.is_none() {
+            return Ok(None);
+        }
+        let (releases, carries) = match op {
+            MarketOp::Cancel { .. } | MarketOp::Claim { .. } => (true, true),
+            MarketOp::Batch { p, .. } => {
+                (matches!(p.kind, BatchKind::Cancel | BatchKind::Claim), true)
+            }
+            MarketOp::Place { .. }
+            | MarketOp::Modify { .. }
+            | MarketOp::Take { .. }
+            | MarketOp::TakeThenRest { .. } => (false, false),
+        };
+        let settlement = match (self.release.unwrap_or(Release::Book), releases) {
+            (Release::Book, _) => Settlement::Internal,
+            (Release::Wallet, true) => Settlement::OwnerWallet,
+            (Release::Wallet, false) => return Err(illegal("release")),
+        };
+        Ok(carries.then_some(settlement))
     }
 }
 

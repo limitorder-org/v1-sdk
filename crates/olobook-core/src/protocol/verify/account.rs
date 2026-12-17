@@ -10,7 +10,6 @@
 use alloy_primitives::{Address, U256};
 
 use super::Refusal;
-use super::checks::Checked;
 use crate::protocol::calls::{BookCall, BrokerCall, Call};
 use crate::protocol::intent::Intent;
 
@@ -34,12 +33,8 @@ fn named(entry: Option<(Address, U256)>, asked: (Address, U256)) -> Result<(), R
 }
 
 /// A deposit of `asked`: the book's `deposit` without a clone, the clone's `depositToBook` through one; it pulls the
-/// amount of its token.
-pub(super) fn deposit(
-    intent: &Intent,
-    call: &Call,
-    asked: (Address, U256),
-) -> Result<Checked, Refusal> {
+/// amount of its token (`enforce`).
+pub(super) fn deposit(intent: &Intent, call: &Call, asked: (Address, U256)) -> Result<(), Refusal> {
     let entry = match (call, intent.via) {
         (Call::Book(BookCall::Deposit { token, amount }), None)
         | (Call::Broker(BrokerCall::DepositToBook { token, amount }), Some(_)) => {
@@ -47,11 +42,7 @@ pub(super) fn deposit(
         }
         (Call::Book(_) | Call::Broker(_) | Call::Router(_) | Call::Approve { .. }, _) => None,
     };
-    named(entry, asked)?;
-    Ok(Checked {
-        value: U256::ZERO,
-        pays: vec![asked],
-    })
+    named(entry, asked)
 }
 
 /// A withdrawal of `asked`: the book's `withdraw` without a clone, the clone's `withdraw` through one; it pulls nothing.
@@ -59,7 +50,7 @@ pub(super) fn withdraw(
     intent: &Intent,
     call: &Call,
     asked: (Address, U256),
-) -> Result<Checked, Refusal> {
+) -> Result<(), Refusal> {
     let entry = match (call, intent.via) {
         (Call::Book(BookCall::Withdraw { token, amount }), None)
         | (Call::Broker(BrokerCall::Withdraw { token, amount }), Some(_)) => {
@@ -67,9 +58,5 @@ pub(super) fn withdraw(
         }
         (Call::Book(_) | Call::Broker(_) | Call::Router(_) | Call::Approve { .. }, _) => None,
     };
-    named(entry, asked)?;
-    Ok(Checked {
-        value: U256::ZERO,
-        pays: Vec::new(),
-    })
+    named(entry, asked)
 }
