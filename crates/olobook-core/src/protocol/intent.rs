@@ -101,6 +101,14 @@ pub enum OrderRef {
         /// The index, 0 to 3.
         index: u8,
     },
+    /// A batch slot: its version and slot, a claim's alone (TRANSACTIONS 3, "A batch claim names its slot": the book
+    /// claims a slot's every filled sub-order).
+    Slot {
+        /// Its version.
+        version: VersionNo,
+        /// The slot.
+        slot: Slot,
+    },
 }
 
 /// One order of a ladder's slot.
@@ -147,14 +155,15 @@ pub enum Action {
         /// The order.
         order: OrderRef,
     },
-    /// A slot's whole new content (`POST ladder/build`): up to four orders by index, and for a modify the mask it
-    /// names (TRANSACTIONS 5: a thin SDK signs a modify only for an intent that names its mask).
+    /// A slot's whole new content (`POST ladder/build`): up to four orders by index, and the mask of the indices its
+    /// call acts on, a post's orders, a cancel's sub-orders or a modify's changed indices (TRANSACTIONS 3, "Ladders": a
+    /// modify requires it; TRANSACTIONS 5: a thin SDK signs a modify only for an intent that names its mask).
     Ladder {
         /// The slot.
         slot: Slot,
         /// The orders by index.
         orders: [Option<LadderOrder>; 4],
-        /// The indices a modify changes.
+        /// The indices the call acts on.
         mask: Option<u8>,
     },
     /// A deposit of `amount` of `token` from the wallet into the book account, the clone's through `via`
@@ -228,6 +237,63 @@ pub enum Exact {
     In,
     /// Exact out: a buy of `quantity`, a sell of `quoteOrderQty`.
     Out,
+}
+
+/// The amount a take request fixes (BACKEND_API 3.2), and so the one rounding bound it reads (3.5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fixed {
+    /// A sell of `quantity` base: exact in, `maxUnsold`.
+    BaseIn(U256),
+    /// A buy of `quantity` base: exact out, `maxExtraOut`.
+    BaseOut(U256),
+    /// A buy for `quoteOrderQty` quote: exact in, `maxUnspent`.
+    QuoteIn(U256),
+    /// A sell for `quoteOrderQty` quote: exact out, `maxExtraOut`.
+    QuoteOut(U256),
+}
+
+impl Fixed {
+    /// The amount a request of `side` fixes.
+    pub fn of(side: Side, amount: Amount) -> Self {
+        match (side, amount) {
+            (Side::Buy, Amount::Quantity(x)) => Self::BaseOut(x),
+            (Side::Buy, Amount::QuoteOrderQty(q)) => Self::QuoteIn(q),
+            (Side::Sell, Amount::Quantity(x)) => Self::BaseIn(x),
+            (Side::Sell, Amount::QuoteOrderQty(x)) => Self::QuoteOut(x),
+        }
+    }
+
+    /// A buy of base.
+    pub fn buy(self) -> bool {
+        matches!(self, Self::BaseOut(_) | Self::QuoteIn(_))
+    }
+
+    /// Quote mode.
+    pub fn quote_mode(self) -> bool {
+        matches!(self, Self::QuoteIn(_) | Self::QuoteOut(_))
+    }
+
+    /// Exact out.
+    pub fn exact_out(self) -> bool {
+        matches!(self, Self::BaseOut(_) | Self::QuoteOut(_))
+    }
+
+    /// The amount.
+    pub fn amount(self) -> U256 {
+        match self {
+            Self::BaseIn(a) | Self::BaseOut(a) | Self::QuoteIn(a) | Self::QuoteOut(a) => a,
+        }
+    }
+
+    /// The rounding bound its take reads (BACKEND_API 3.5's table): an exact output's extra, a quote buy's unspent
+    /// quote, a base sell's unsold base.
+    pub fn rounding_bound(self) -> &'static str {
+        match self {
+            Self::BaseOut(_) | Self::QuoteOut(_) => "maxExtraOut",
+            Self::QuoteIn(_) => "maxUnspent",
+            Self::BaseIn(_) => "maxUnsold",
+        }
+    }
 }
 
 /// The entry family a legal request is built as (BACKEND_API 3.1, the table's "Entry" column).

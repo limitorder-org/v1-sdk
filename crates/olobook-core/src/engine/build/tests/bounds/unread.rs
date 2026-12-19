@@ -185,3 +185,41 @@ fn a_take_refuses_another_requests_rounding() {
         }
     }
 }
+
+/// Spec: TRANSACTIONS 1 (a bound the request does not read is refused, before anything else of the request is read: a
+/// cancel's or a claim's deadline whatever its order, an amend's deadline though its required maxIn is missing);
+/// BACKEND_API 1.5 (-1013 before -2011 or a preview)
+#[test]
+fn a_bound_not_read_is_refused_before_anything_else() {
+    let mut chain = worked();
+    rest(&mut chain, alice(), ASK, false, u(1_000_000), 7);
+    let view = Overlay::new(&chain.state);
+    let late = ConfirmedBounds {
+        deadline: Some(u64::MAX),
+        ..ConfirmedBounds::default()
+    };
+    let bobs = OrderRef::Pool {
+        version: VersionNo(1),
+        pos: Pos(1),
+    };
+    let unfilled = OrderRef::Pool {
+        version: VersionNo(1),
+        pos: Pos(7),
+    };
+    for action in [
+        Action::Cancel { order: bobs },
+        Action::Claim { order: unfilled },
+        Action::Amend {
+            order: unfilled,
+            new_tick: Tick(ASK + 1),
+            new_quantity: u(1_000_000),
+        },
+    ] {
+        let i = intent(action, Funding::BookOnly);
+        assert_eq!(
+            built(build(&view, &i, &late, &ctx())),
+            refused("deadline"),
+            "{action:?}"
+        );
+    }
+}

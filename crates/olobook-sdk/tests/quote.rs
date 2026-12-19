@@ -45,6 +45,7 @@ fn config(book: Address, router: Address) -> ChainConfig {
         router,
         broker_factory: None,
         weth: None,
+        fee_on_transfer: BTreeSet::new(),
     }
 }
 
@@ -111,7 +112,6 @@ async fn thick() -> (Client, Arc<IndexerSource>, BuildContext) {
         source: Arc::clone(&source),
         options: ThickOptions {
             seed: Seed::Fixed(ctx.seed),
-            ..ThickOptions::default()
         },
     };
     let chain = config(meta.book, meta.config.router.unwrap());
@@ -329,5 +329,26 @@ async fn a_thin_quote_asked_to_leave_out_another_maker_is_refused_unsent() {
     assert!(
         matches!(got.await, Err(SdkError::UnsentExclude(s)) if s == BTreeSet::from([wallet, clone]))
     );
+    assert!(seen.lock().unwrap().is_empty());
+}
+
+/// Spec: BACKEND_API 3.4 (a quote takes no limit and no version: one within a limit or of one version is a thick SDK's
+/// to make on its own book, and a thin SDK refuses it before it asks, never sending a quote that would ignore them)
+#[tokio::test]
+async fn a_thin_quote_within_a_limit_or_of_one_version_is_refused_unsent() {
+    let (client, seen) = thin().await;
+    let taker = client.taker();
+    let limited = TakeRequest {
+        limit_tick: Some(Tick(34_334_567)),
+        ..buy()
+    };
+    let versioned = TakeRequest {
+        version: Some(VERSION),
+        ..buy()
+    };
+    for req in [limited, versioned] {
+        let got = taker.quote(&req, None, Funding::Wallet, None).await;
+        assert!(matches!(got, Err(SdkError::MissingFact(_))), "{got:?}");
+    }
     assert!(seen.lock().unwrap().is_empty());
 }

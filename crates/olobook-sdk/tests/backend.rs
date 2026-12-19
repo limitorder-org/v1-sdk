@@ -288,8 +288,7 @@ async fn tickers_of_one_market_or_of_all() {
 }
 
 /// Spec: BACKEND_API 5.1 (`account`: `address`; each row's `flipPending`), 4.3 (`openOrders`, `allOrders` and `myTrades`: `address`, a market,
-/// `before` and `limit`, each answering `{ asOfBlock, …, next }`; `myTrades`' rows each with its `version`; `order`: a
-/// market and `orderId`, or `slot` and `index`), 1.4 (`minBlock`)
+/// `before` and `limit`, each answering `{ asOfBlock, …, next }`; `myTrades`' rows each with its `version`), 1.4 (`minBlock`)
 #[tokio::test]
 async fn a_wallets_reads_send_their_parameters() {
     let (backend, api) = backend().await;
@@ -339,6 +338,15 @@ async fn a_wallets_reads_send_their_parameters() {
         trades.trades.as_slice(),
         [MyTrade::Fill(f), MyTrade::Take(t)] if f.version == one && t.version == one
     ));
+}
+
+/// Spec: BACKEND_API 4.3 (`order`: `address`, a market, and `orderId` for a pool order, or `slot`, `index`, `version`
+/// and `maker` for a batch sub-order, each its maker's in its version)
+#[tokio::test]
+async fn an_order_lookup_sends_its_identity() {
+    let (backend, api) = backend().await;
+    let who = Address::repeat_byte(0xc);
+    let me = "0x0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c";
     let pool = OrderLookup::Pool {
         order_id: U256::from(1u8),
     };
@@ -348,14 +356,32 @@ async fn a_wallets_reads_send_their_parameters() {
         format!("order?address={me}&marketId=1&orderId=1")
     );
     assert_eq!((as_of, order.order_id), (100, Some(U256::from(1u8))));
+    // A sub-order is its maker's in its version (4.3): the lookup names both, the wallet's Broker clone here.
     let sub = OrderLookup::Batch {
+        version: VersionNo(2),
+        maker: Address::repeat_byte(0xd),
         slot: Slot(7),
         index: 3,
     };
     api.order(who, MarketId(1), sub, None).await.unwrap();
     assert_eq!(
         last(&backend),
-        format!("order?address={me}&marketId=1&slot=7&index=3")
+        format!(
+            "order?address={me}&marketId=1&slot=7&index=3&version=2\
+             &maker=0x0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d"
+        )
+    );
+    // The wallet's own sub-order of another version at the same slot and index is another lookup.
+    let own = OrderLookup::Batch {
+        version: VersionNo(1),
+        maker: Address::repeat_byte(0xc),
+        slot: Slot(7),
+        index: 3,
+    };
+    api.order(who, MarketId(1), own, None).await.unwrap();
+    assert_eq!(
+        last(&backend),
+        format!("order?address={me}&marketId=1&slot=7&index=3&version=1&maker={me}")
     );
 }
 

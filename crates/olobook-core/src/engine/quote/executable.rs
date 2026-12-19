@@ -16,6 +16,7 @@ use crate::engine::overlay::Overlay;
 use crate::engine::walk::{SimFill, TakeOutcome, capacity, take, walked_base};
 use crate::protocol::grid::MAX_TICK;
 use crate::protocol::ids::Tick;
+pub use crate::protocol::intent::Fixed;
 use crate::protocol::params::{Tag, TakeParams, mode};
 use crate::protocol::take_list::TakeList;
 
@@ -24,43 +25,6 @@ pub(crate) const MAX_AMOUNT: U256 = U256::from_limbs([u64::MAX, (1 << 48) - 1, 0
 /// FOK's largest tolerance, 2^77 − 1.
 pub(crate) const MAX_LEFT: U256 = U256::from_limbs([u64::MAX, (1 << 13) - 1, 0, 0]);
 const PPM: u64 = 1_000_000;
-
-/// The amount a take request fixes (BACKEND_API 3.2).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Fixed {
-    /// A sell of `quantity` base: exact in.
-    BaseIn(U256),
-    /// A buy of `quantity` base: exact out.
-    BaseOut(U256),
-    /// A buy for `quoteOrderQty` quote: exact in.
-    QuoteIn(U256),
-    /// A sell for `quoteOrderQty` quote: exact out.
-    QuoteOut(U256),
-}
-
-impl Fixed {
-    /// A buy of base.
-    pub fn buy(self) -> bool {
-        matches!(self, Self::BaseOut(_) | Self::QuoteIn(_))
-    }
-
-    /// Quote mode.
-    pub fn quote_mode(self) -> bool {
-        matches!(self, Self::QuoteIn(_) | Self::QuoteOut(_))
-    }
-
-    /// Exact out.
-    pub fn exact_out(self) -> bool {
-        matches!(self, Self::BaseOut(_) | Self::QuoteOut(_))
-    }
-
-    /// The amount.
-    pub fn amount(self) -> U256 {
-        match self {
-            Self::BaseIn(a) | Self::BaseOut(a) | Self::QuoteIn(a) | Self::QuoteOut(a) => a,
-        }
-    }
-}
 
 /// A request on a list as the take sends it.
 #[derive(Clone, Debug, PartialEq, Eq)]

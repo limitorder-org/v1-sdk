@@ -11,7 +11,8 @@
 //! an older version's tag, proved by its storage: the book keys a version's positions and slots by its whole C (v1-core
 //! `OloSlots.orderSlot`, `batchSlot`), so a C whose `orderWord` or `batchOf` reads non-zero at the position or slot the
 //! main names ([`tag_claim`]) is that version's own. A tag no read proves is refused, and no bound or need comes from a
-//! tag the SDK did not verify.
+//! tag the SDK did not verify. The SDK's own configuration adds the output tokens its caller knows to take a fee on
+//! transfer, empty unless the caller gives them (TRANSACTIONS 5).
 
 mod account;
 mod approvals;
@@ -21,6 +22,7 @@ mod claims;
 pub use claims::{Probe, tag_claim};
 
 use alloy_primitives::{Address, U256};
+use std::collections::BTreeSet;
 use thiserror::Error;
 
 use crate::protocol::calls::{Call, CallError, Target, decode_call};
@@ -87,7 +89,7 @@ pub struct CloneFacts {
 }
 
 /// What the SDK holds or reads for itself (TRANSACTIONS 5: "the SDK's own configuration").
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Facts {
     /// The configured chain.
     pub chain_id: u64,
@@ -109,6 +111,9 @@ pub struct Facts {
     pub older: Option<Tag>,
     /// The SDK's clock (unix seconds).
     pub now: u64,
+    /// The output tokens the SDK's caller knows to take a fee on transfer (TRANSACTIONS 2, 5), by registry id: a hard
+    /// minOut on one is refused. Empty unless the caller gives one, so the check is as good as the caller's list.
+    pub fee_on_transfer: BTreeSet<TokenId>,
 }
 
 /// An approval a main transaction needs: of `token`, to `spender`, at most `amount`.
@@ -131,8 +136,9 @@ pub struct Verified {
     pub needs: Vec<Need>,
 }
 
-/// Why the SDK does not sign.
+/// Why the SDK does not sign. New refusals may come in a minor version: a caller's match keeps an arm for others.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
+#[non_exhaustive]
 pub enum Refusal {
     /// The response's shape is not `[(approve_reset?, approve) per token, main]`, a token twice, or its groups out of
     /// order.

@@ -130,7 +130,9 @@ fn bounds_the_build_cannot_enforce_are_refused() {
     };
     assert_eq!(
         build(&view, &market, &no_limit, &ctx()),
-        Err(BuildError::Preview { bound: "limitTick" })
+        Err(BuildError::Preview {
+            missing: vec!["limitTick"]
+        })
     );
     let no_min = ConfirmedBounds {
         min_out: None,
@@ -138,7 +140,9 @@ fn bounds_the_build_cannot_enforce_are_refused() {
     };
     assert_eq!(
         build(&view, &market, &no_min, &ctx()),
-        Err(BuildError::Preview { bound: "minOut" })
+        Err(BuildError::Preview {
+            missing: vec!["minOut"]
+        })
     );
     let tight = ConfirmedBounds {
         max_extra_out: Some(u(8_999)),
@@ -147,7 +151,7 @@ fn bounds_the_build_cannot_enforce_are_refused() {
     assert_eq!(
         build(&view, &market, &tight, &ctx()),
         Err(BuildError::Unenforceable {
-            constraint: "rounding"
+            constraint: "maxExtraOut"
         })
     );
     let book_take = intent(
@@ -170,6 +174,53 @@ fn bounds_the_build_cannot_enforce_are_refused() {
         build(&view, &market, &take_bounds(), &fot),
         Err(BuildError::Unenforceable {
             constraint: "minOut"
+        })
+    );
+    // A minOut of 0 holds nothing the token's fee could take from.
+    let none_held = ConfirmedBounds {
+        min_out: Some(U256::ZERO),
+        ..take_bounds()
+    };
+    assert!(build(&view, &market, &none_held, &fot).is_ok());
+}
+
+/// Spec: BACKEND_API 3.6 (a preview's `missing`: every bound the request requires that it lacks, at once, in
+/// TRANSACTIONS 1's order: `limitTick`, `maxIn`, `minOut`, the rounding bound, then `version`); TRANSACTIONS 1 (a router
+/// swap requires limitTick, maxIn, minOut and its rounding bound, a book take limitTick and its rounding bound; a take
+/// its version)
+#[test]
+fn a_preview_lists_every_bound_it_lacks() {
+    let chain = worked();
+    let view = Overlay::new(&chain.state);
+    let none = ConfirmedBounds::default();
+    let swap = intent(
+        buy_quantity(1_111_000, OrderType::Market, None),
+        Funding::Wallet,
+    );
+    assert_eq!(
+        build(&view, &swap, &none, &ctx()),
+        Err(BuildError::Preview {
+            missing: vec!["limitTick", "maxIn", "minOut", "maxExtraOut", "version"]
+        })
+    );
+    let book_take = intent(
+        buy_quantity(1_111_000, OrderType::Market, None),
+        Funding::BookOnly,
+    );
+    assert_eq!(
+        build(&view, &book_take, &none, &ctx()),
+        Err(BuildError::Preview {
+            missing: vec!["limitTick", "maxExtraOut", "version"]
+        })
+    );
+    let no_version = ConfirmedBounds {
+        version: None,
+        ..take_bounds()
+    };
+    assert_eq!(
+        build(&view, &swap, &no_version, &ctx()),
+        Err(BuildError::Preview {
+            missing: vec!["version"]
         })
     );
 }

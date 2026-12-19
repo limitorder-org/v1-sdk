@@ -1,8 +1,8 @@
 //! A mock indexing service (IS API 2.1, 4.1-4.3, and an empty 5.2) over devnet-full's frozen stream
 //! (testdata/README.md): a snapshot the core exports after block `S` (an input, as the writer's would be), every later
 //! block as a BlockMessage whose `bookHash` is the oracle's (`ts-book-hashes.jsonl`), served by `/events` up to a block
-//! and by the stream after it, with scripted faults: a wrong hash, a close code, a reorg through `orphan.jsonl`.
-//! Another book can be listed first on the same chain, both then at `{chainId}:{book}` paths (IS API 1.7, 2.1), the
+//! and by the stream after it, with scripted faults: a wrong hash, a close code, a reorg through `orphan.jsonl`, an
+//! `/events` page refused 410. Another book can be listed first on the same chain, both then at `{chainId}:{book}` paths (IS API 1.7, 2.1), the
 //! other's never served. And it can leave a request unanswered: a snapshot after the first, a stream's handshake, or a
 //! stream after some blocks, its connection held open. A test can close every stream open with a code of its choice
 //! (`Mock::closing`).
@@ -51,6 +51,8 @@ pub(crate) struct Mock {
     slow_ms: AtomicU64,
     /// Snapshot requests still to fail with 503.
     pub(crate) failing: AtomicU64,
+    /// `/events` requests still to be answered `410 reload_snapshot`.
+    pub(crate) events_gone: AtomicU64,
     /// Snapshot requests after the first served still to go unanswered.
     pub(crate) hanging: AtomicU64,
     /// The next snapshot request after the first served waits for this to be notified.
@@ -185,6 +187,7 @@ impl Mock {
             generation: AtomicU64::new(7),
             slow_ms: AtomicU64::new(0),
             failing: AtomicU64::new(0),
+            events_gone: AtomicU64::new(0),
             hanging: AtomicU64::new(0),
             held: Mutex::new(None),
             snapshot_arrivals: Mutex::new(Vec::new()),
@@ -366,7 +369,7 @@ async fn events(
     let hash: B256 = q["hash"].parse().unwrap();
     let limit: usize = q["limit"].parse().unwrap();
     mock.slow().await;
-    if generation != mock.generation() {
+    if generation != mock.generation() || take_one(&mock.events_gone) {
         return gone();
     }
     let Some(from) = mock.position(after, hash) else {

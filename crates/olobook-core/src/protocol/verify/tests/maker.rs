@@ -366,8 +366,10 @@ const SUB: OrderRef = OrderRef::Batch {
     index: 1,
 };
 
-/// Spec: TRANSACTIONS 5 (check 5: a sub-order's cancel or claim names its slot and index, its version's tag);
-/// TRANSACTIONS 2 (a sub-order's cancel and claim are manageBatchSubs's)
+/// Spec: TRANSACTIONS 5 (check 5: a sub-order's cancel names its slot and index, its version's tag; a batch claim the
+/// intent's slot and version, a claim of the slot's every filled sub-order, and an intent that names a sub-order's
+/// index for a claim refused); TRANSACTIONS 3 ("A batch claim names its slot"); TRANSACTIONS 2 (a sub-order's cancel
+/// and claim are manageBatchSubs's)
 #[test]
 fn a_sub_orders_cancel_and_claim_name_its_slot() {
     let none = ConfirmedBounds::default();
@@ -396,7 +398,11 @@ fn a_sub_orders_cancel_and_claim_name_its_slot() {
         ),
         param("mask")
     );
-    let claim = intent(Action::Claim { order: SUB }, Funding::Wallet);
+    let slot = OrderRef::Slot {
+        version: VersionNo(1),
+        slot: Slot(7),
+    };
+    let claim = intent(Action::Claim { order: slot }, Funding::Wallet);
     assert!(
         check(
             &claim,
@@ -412,6 +418,26 @@ fn a_sub_orders_cancel_and_claim_name_its_slot() {
             &[sub_order_call(BatchKind::Claim, 8, 0, None)]
         ),
         param("batch")
+    );
+    // One sub-order's claim is no call of the book's: the same calldata, named by an index, is not signed.
+    let by_index = intent(Action::Claim { order: SUB }, Funding::Wallet);
+    assert_eq!(
+        check(
+            &by_index,
+            &none,
+            &[sub_order_call(BatchKind::Claim, 7, 0, None)]
+        ),
+        Err(Refusal::Illegal(Illegal { parameter: "index" }))
+    );
+    // A slot is a claim's alone.
+    let cancel_slot = intent(Action::Cancel { order: slot }, Funding::Wallet);
+    assert_eq!(
+        check(
+            &cancel_slot,
+            &none,
+            &[sub_order_call(BatchKind::Cancel, 7, 0b1111, None)]
+        ),
+        Err(Refusal::Illegal(Illegal { parameter: "kind" }))
     );
 }
 

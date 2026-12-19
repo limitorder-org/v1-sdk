@@ -18,14 +18,12 @@ pub use reset::ResetTokens;
 pub use router::Router;
 pub use taker::{Quote, QuoteMaker, Taker, quote_query};
 
-use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use alloy_primitives::{Address, U256};
 use olobook_core::engine::build::{Build, BuildContext, build};
 use olobook_core::engine::overlay::Overlay;
 use olobook_core::protocol::calls::{Call, encode_call};
-use olobook_core::protocol::ids::TokenId;
 use olobook_core::protocol::intent::{ApprovalMode, ConfirmedBounds, Intent};
 use olobook_core::protocol::verify::{TxKind, UnsignedTx};
 
@@ -56,11 +54,10 @@ pub enum Mode {
     },
 }
 
-/// What a thick build reads besides the followed state and the client's contracts.
+/// What a thick build reads besides the followed state and the client's [`ChainConfig`], whose fee-on-transfer
+/// tokens it refuses a hard `minOut` on.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ThickOptions {
-    /// Output tokens known to take a fee on transfer (TRANSACTIONS 2): the caller's, none by default.
-    pub fee_on_transfer: BTreeSet<TokenId>,
     /// The seed of each build's position draws (OLO_INDEXING 6).
     pub seed: Seed,
 }
@@ -185,7 +182,7 @@ impl Client {
                     book: self.config.book,
                     router: self.config.router,
                     weth: self.config.weth,
-                    fee_on_transfer: options.fee_on_transfer.clone(),
+                    fee_on_transfer: self.config.fee_on_transfer.clone(),
                     seed: options.seed.draw()?,
                 };
                 let built = source.read_view(|state, view| match min_block {
@@ -197,12 +194,15 @@ impl Client {
                 })??;
                 transactions(&self.rpc, source, intent, &built, &self.resets).await
             }
-            Mode::Thin { backend } => backend
-                .build_at(intent, bounds, min_block)
-                .await
-                .map_err(|e| not_synced(e, min_block))?
-                .transactions
-                .ok_or(SdkError::MissingFact("a build without transactions")),
+            Mode::Thin { backend } => {
+                let built = backend
+                    .build_at(intent, bounds, min_block)
+                    .await
+                    .map_err(|e| not_synced(e, min_block))?;
+                built.transactions.ok_or(SdkError::Preview {
+                    missing: built.missing,
+                })
+            }
         }
     }
 

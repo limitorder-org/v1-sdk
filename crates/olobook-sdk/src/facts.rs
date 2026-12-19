@@ -7,9 +7,12 @@
 //! comes from the deployment its source follows and the router's `weth()` (IS API 2.1; OLO_ROUTER).
 
 use alloy_primitives::{Address, U256};
+use std::collections::BTreeSet;
+
 use olobook_core::protocol::batch_word::MainWord;
 use olobook_core::protocol::calls::{Call, Target, decode_call};
 use olobook_core::protocol::config_word::ConfigWord;
+use olobook_core::protocol::ids::TokenId;
 use olobook_core::protocol::intent::{Action, Intent, OrderRef};
 use olobook_core::protocol::params::{Tag, config_of};
 use olobook_core::protocol::verify::{
@@ -21,7 +24,7 @@ use crate::indexer::IndexerSource;
 use crate::rpc::{BlockRef, Rpc, clone_code};
 
 /// The SDK's configuration of a chain (TRANSACTIONS 5, "the SDK's own configuration").
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChainConfig {
     /// The chain.
     pub chain_id: u64,
@@ -32,14 +35,19 @@ pub struct ChainConfig {
     /// The Broker factory.
     pub broker_factory: Option<Address>,
     /// WETH's registry id, when the router has one.
-    pub weth: Option<olobook_core::protocol::ids::TokenId>,
+    pub weth: Option<TokenId>,
+    /// The output tokens the caller knows to take a fee on transfer, empty unless it gives them: a hard `minOut` on
+    /// one is refused, by a thick build and by the checks before signing alike (TRANSACTIONS 2, "Output tokens that
+    /// take a fee on transfer"; 5, check 6), so the protection is as good as the list the caller keeps.
+    pub fee_on_transfer: BTreeSet<TokenId>,
 }
 
 impl ChainConfig {
     /// A thick client's configuration of the chain its source follows: the book, the router and the Broker factory of
     /// the deployment, as the indexing service the client runs lists them (IS API 2.1, `sources`), its own
     /// configuration; and WETH, the router's `weth()` read on `rpc`, by its registry id in the followed state, none
-    /// while the book has not registered it (OLO_ROUTER; OLO_INDEXING 1.3). `rpc` must be on the deployment's chain.
+    /// while the book has not registered it (OLO_ROUTER; OLO_INDEXING 1.3); no fee-on-transfer token, which only the
+    /// caller knows. `rpc` must be on the deployment's chain.
     pub async fn from_source(source: &IndexerSource, rpc: &Rpc) -> Result<Self, SdkError> {
         let deployment = source.read(|state| *state.config())?;
         if rpc.chain_id().await? != deployment.chain_id {
@@ -55,6 +63,7 @@ impl ChainConfig {
             router,
             broker_factory: deployment.broker_factory,
             weth: source.read(|state| state.token_id(weth))?,
+            fee_on_transfer: BTreeSet::new(),
         })
     }
 }
@@ -147,6 +156,7 @@ pub async fn read(
         live_mask,
         older,
         now,
+        fee_on_transfer: config.fee_on_transfer.clone(),
     })
 }
 
@@ -155,8 +165,8 @@ fn no_market(intent: &Intent) -> MarketFacts {
     MarketFacts {
         id: intent.market,
         k: U256::ZERO,
-        base: olobook_core::protocol::ids::TokenId(0),
-        quote: olobook_core::protocol::ids::TokenId(0),
+        base: TokenId(0),
+        quote: TokenId(0),
         base_address: Address::ZERO,
         quote_address: Address::ZERO,
         current: Tag::default(),
@@ -256,6 +266,8 @@ async fn side_of(
             let live = main.subs.get(at).is_some_and(|sub| !sub.is_empty());
             Ok(main.sides.get(at).copied().filter(|_| live))
         }
+        // A slot names no one order: no amend reads it (TRANSACTIONS 3, "A batch claim names its slot").
+        OrderRef::Slot { .. } => Ok(None),
     }
 }
 

@@ -81,7 +81,10 @@ impl BackendSource {
     }
 
     /// `GET order` (BACKEND_API 4.3): one of the wallet's orders of `market`, and the block it was read at. One it does
-    /// not find is `404 -2013`.
+    /// not find is `404 -2013`. A batch sub-order is named with its `version` and its `maker`, the wallet or one of its
+    /// Broker clones: a `maker` that is another account answers `400 -1100`, and so does a lookup that more than one
+    /// order matches, which the backend never answers with one of them. A hosted API that predates those parameters
+    /// refuses them.
     pub async fn order(
         &self,
         who: Address,
@@ -92,9 +95,16 @@ impl BackendSource {
         let mut q = vec![address(who), ("marketId", market.0.to_string())];
         match at {
             OrderLookup::Pool { order_id } => q.push(("orderId", wire::write_amount(order_id))),
-            OrderLookup::Batch { slot, index } => {
+            OrderLookup::Batch {
+                version,
+                maker,
+                slot,
+                index,
+            } => {
                 q.push(("slot", slot.0.to_string()));
                 q.push(("index", index.to_string()));
+                q.push(("version", version.0.to_string()));
+                q.push(("maker", wire::write_address(maker)));
             }
         }
         let body = self.get("order", &q, min_block).await?;

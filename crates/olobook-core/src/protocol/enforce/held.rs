@@ -202,10 +202,7 @@ fn operation(op: &MarketOp, order_side: Option<bool>) -> Result<Held, Underived>
             // escrows `quoteUp(stored ≤ R, worst) ≤ ceil(R × P)`: together at most `ceil(A × P) + ceil(A × P × f) + 1`
             // (TRANSACTIONS 2). A sell spends its amount.
             let spent = if buy {
-                let (most, _) = take_bounds(true, false, p.amount, p.amount, worst, p.tag.fee_ppm)?;
-                most.checked_add(U256::from(1u8)).ok_or(ArithmeticError {
-                    op: "takeThenRest max in",
-                })?
+                rest_buy_max_in(p.amount, worst, p.tag.fee_ppm)?
             } else {
                 p.amount
             };
@@ -226,13 +223,39 @@ fn operation(op: &MarketOp, order_side: Option<bool>) -> Result<Held, Underived>
             })
         }
         MarketOp::Cancel { .. } | MarketOp::Claim { .. } => Ok(Held::spending(Spend::nothing())),
-        MarketOp::Batch { p, amounts, .. } => batch(p, amounts),
+        MarketOp::Batch { p, amounts, .. } => Ok(batch(p, amounts)?),
+    }
+}
+
+/// The most a takeThenRest buy of `amount` pulls when its fills and its rest are at `worst` or better (TRANSACTIONS 2):
+/// its fills F pay at most `ceil(F × P) + ceil(F × P × f)` and its rest R ≤ A − F escrows `quoteUp(stored ≤ R, worst) ≤
+/// ceil(R × P)`, together at most `ceil(A × P) + ceil(A × P × f) + 1`.
+pub(crate) fn rest_buy_max_in(
+    amount: U256,
+    worst: Tick,
+    fee_ppm: u32,
+) -> Result<U256, ArithmeticError> {
+    let (most, _) = take_bounds(true, false, amount, amount, worst, fee_ppm)?;
+    most.checked_add(U256::from(1u8)).ok_or(ArithmeticError {
+        op: "takeThenRest max in",
+    })
+}
+
+/// What a batch operation escrows on each side, (base, quote): its rested orders' escrows, each whole.
+pub(crate) fn batch_escrows(
+    p: &BatchParams,
+    amounts: &[U256; 4],
+) -> Result<(U256, U256), ArithmeticError> {
+    match batch(p, amounts)?.spend {
+        Spend::Market { base, quote } => Ok((base, quote)),
+        // A batch operation spends the market's tokens alone.
+        Spend::Token { .. } => Ok((U256::ZERO, U256::ZERO)),
     }
 }
 
 /// A batch operation: the orders it rests (a post's or a replace's named orders, a modify's masked ones), each escrowed
 /// whole on its side; a cancel or a claim spends nothing. The tick of the one order it rests, when it rests one.
-fn batch(p: &BatchParams, amounts: &[U256; 4]) -> Result<Held, Underived> {
+fn batch(p: &BatchParams, amounts: &[U256; 4]) -> Result<Held, ArithmeticError> {
     let rests = |i: usize, amount: &U256| match p.kind {
         BatchKind::Post | BatchKind::Replace => !amount.is_zero(),
         BatchKind::Modify => p.mask >> i & 1 == 1,
@@ -292,7 +315,7 @@ fn worst_tick(list: &TakeList, buy: bool) -> Result<Tick, Underived> {
 }
 
 /// An order's whole escrow (OLO_INDEXING 1.2): an ask's stored base, a bid's `quoteUp(stored, t)`.
-fn escrow(amount: U256, t: Tick, is_bid: bool) -> Result<U256, ArithmeticError> {
+pub(crate) fn escrow(amount: U256, t: Tick, is_bid: bool) -> Result<U256, ArithmeticError> {
     let stored = Stored::of(amount)?.amount()?;
     if is_bid {
         quote_up(stored, t)

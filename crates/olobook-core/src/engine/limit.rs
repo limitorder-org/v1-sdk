@@ -17,7 +17,7 @@ use crate::engine::overlay::Overlay;
 use crate::engine::positions::{DEFAULT_PROBES, PLACE_PROBES, Picker, Placement, REST_PROBES};
 use crate::engine::quote::{Fixed, TakeQuote, TakeRequest, quote};
 use crate::engine::walk::{RestOutcome, TakeOutcome, take_then_rest};
-use crate::protocol::grid::{Stored, is_maker_tick, meets_min_quote, quote_up};
+use crate::protocol::grid::{Stored, is_maker_tick, meets_min_quote};
 use crate::protocol::ids::{MarketId, Tick};
 use crate::protocol::params::{PlaceParams, RestParams};
 use crate::protocol::take_list::TakeList;
@@ -106,13 +106,20 @@ pub fn crosses(
         })
 }
 
-fn arith(op: &'static str) -> EngineError {
-    EngineError::Arithmetic(crate::protocol::error::ArithmeticError { op })
-}
-
 /// A limit order's plan: refused off the maker grid, below minQuote, a LIMIT_MAKER that crosses
 /// ([`EngineError::WouldCross`]), and when no position is free.
 pub fn limit(view: &Overlay<'_>, req: &LimitRequest) -> Result<LimitPlan, EngineError> {
+    let crossed = crosses(view, req.market, req.is_bid, req.limit_tick, req.maker);
+    limit_crossing(view, req, crossed)
+}
+
+/// [`limit`]'s plan, `crossed` what [`crosses`] says of the request at the view: the builder decides it once, for the
+/// settle bits and the version a crossing order needs as much as for the call.
+pub(crate) fn limit_crossing(
+    view: &Overlay<'_>,
+    req: &LimitRequest,
+    crossed: bool,
+) -> Result<LimitPlan, EngineError> {
     let state = view.state();
     let market = state
         .book()
@@ -121,7 +128,6 @@ pub fn limit(view: &Overlay<'_>, req: &LimitRequest) -> Result<LimitPlan, Engine
     if !is_maker_tick(req.limit_tick, market.spacing) {
         return Err(TakeRefusal::TickOutOfRange.into());
     }
-    let crossed = crosses(view, req.market, req.is_bid, req.limit_tick, req.maker);
     if crossed && req.maker_only {
         return Err(EngineError::WouldCross);
     }
@@ -136,11 +142,7 @@ pub fn limit(view: &Overlay<'_>, req: &LimitRequest) -> Result<LimitPlan, Engine
         let at = picker
             .pick(req.seed, DEFAULT_PROBES, PLACE_PROBES)
             .ok_or(EngineError::NoFreePosition)?;
-        let escrow = if req.is_bid {
-            quote_up(amount, req.limit_tick)?
-        } else {
-            amount
-        };
+        let escrow = crate::protocol::enforce::escrow(req.quantity, req.limit_tick, req.is_bid)?;
         let params = PlaceParams {
             is_bid: req.is_bid,
             tick: req.limit_tick,
@@ -242,13 +244,11 @@ fn at_limit(list: &TakeList, limit: Tick) -> TakeList {
 
 /// The most a crossing buy of `quantity` at `limit` pulls: fills F at the limit or better pay at most `ceil(F × P) +
 /// ceil(F × P × f)`, the rest R escrows `quoteUp(stored ≤ R, limit) ≤ ceil(R × P)`; with F + R = quantity the sum is
-/// at most `ceil(A × P) + ceil(A × P × f) + 1`.
+/// at most `ceil(A × P) + ceil(A × P × f) + 1` (`protocol::enforce`'s, which the builder and the checks hold it to).
 pub fn buy_max_in(quantity: U256, limit: Tick, fee_ppm: u32) -> Result<U256, EngineError> {
-    let (worst, _) =
-        crate::engine::quote::worst_of(true, false, quantity, quantity, limit, fee_ppm)?;
-    worst
-        .checked_add(U256::from(1u8))
-        .ok_or(arith("limit max in"))
+    Ok(crate::protocol::enforce::rest_buy_max_in(
+        quantity, limit, fee_ppm,
+    )?)
 }
 
 #[cfg(test)]

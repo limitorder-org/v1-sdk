@@ -6,6 +6,7 @@
 
 use super::*;
 use crate::derived::fixtures::take;
+use crate::protocol::batch_word::BatchKind;
 use crate::protocol::calls::{Settlement, encode_call};
 use crate::protocol::params::Tag;
 use crate::protocol::verify::{
@@ -13,10 +14,15 @@ use crate::protocol::verify::{
 };
 
 /// The SDK's own facts of market 1 on `chain` (TRANSACTIONS 5, "Facts read on the chain"): K, the tokens' addresses,
-/// the current tag (5,000 bps, 50 ppm, version 1), the clone of `owner()` when the intent goes through one.
+/// the current tag as `configOf` gives it, the market's current version's, the clone of `owner()` when the intent goes
+/// through one.
 fn facts(chain: &Chain, intent: &Intent, order_side: Option<bool>, live_mask: Option<u8>) -> Facts {
     let book_state = chain.state.book();
     let address = |id| book_state.token(TokenId(id)).unwrap().address;
+    let market = book_state.market(MarketId(1)).unwrap();
+    let current = book_state
+        .version((MarketId(1), market.current_version))
+        .unwrap();
     Facts {
         chain_id: intent.chain_id,
         book: book(),
@@ -24,15 +30,15 @@ fn facts(chain: &Chain, intent: &Intent, order_side: Option<bool>, live_mask: Op
         weth: None,
         market: MarketFacts {
             id: MarketId(1),
-            k: book_state.market(MarketId(1)).unwrap().key,
+            k: market.key,
             base: TokenId(1),
             quote: TokenId(2),
             base_address: address(1),
             quote_address: address(2),
             current: Tag {
-                maker_bps: 5_000,
-                fee_ppm: 50,
-                version: VersionNo(1),
+                maker_bps: current.maker_bps,
+                fee_ppm: current.fee_ppm,
+                version: current.version,
             },
         },
         clone: intent.via.map(|address| CloneFacts {
@@ -42,6 +48,7 @@ fn facts(chain: &Chain, intent: &Intent, order_side: Option<bool>, live_mask: Op
         }),
         order_side,
         live_mask,
+        fee_on_transfer: BTreeSet::new(),
         older: None,
         now: 1_000,
     }
@@ -384,7 +391,9 @@ fn an_amend_requires_max_in() {
             checked(verify_with(&chain, &i, &none, &loose, side, None))
         ),
         (
-            Err(BuildError::Preview { bound: "maxIn" }),
+            Err(BuildError::Preview {
+                missing: vec!["maxIn"]
+            }),
             Err(Refusal::Unconfirmed { bound: "maxIn" })
         )
     );
@@ -444,7 +453,7 @@ fn a_claim_with_nothing_to_claim_is_refused() {
         )),
         Ok(())
     );
-    // A slot of two asks, nothing filled: no index has anything to claim.
+    // A slot of two asks, nothing filled: nothing to claim.
     post(
         &mut chain,
         alice(),
@@ -456,22 +465,79 @@ fn a_claim_with_nothing_to_claim_is_refused() {
             None,
         ],
     );
-    for index in [0, 1] {
-        let batch = OrderRef::Batch {
+    let slot = OrderRef::Slot {
+        version: VersionNo(1),
+        slot: Slot(9),
+    };
+    assert_eq!(
+        built(build(
+            &Overlay::new(&chain.state),
+            &claim(slot),
+            &none,
+            &ctx()
+        )),
+        Err(BuildError::NothingToDo)
+    );
+}
+
+/// Spec: TRANSACTIONS 3 ("A batch claim names its slot": the book claims a slot's every filled sub-order, so a claim
+/// names the slot and its version; one by a sub-order's index refused, `-1100` `index`, API.md 1.5; a slot is no
+/// order to cancel); TRANSACTIONS 2 (a batch claim is manageBatchSubs's)
+#[test]
+fn a_batch_claim_names_its_slot() {
+    let mut chain = worked();
+    post(
+        &mut chain,
+        alice(),
+        9,
+        [
+            Some((ASK, false, u(1_000_000))),
+            Some((ASK + 20, false, u(1_000_000))),
+            None,
+            None,
+        ],
+    );
+    // Bob buys 1,000 of index 0 at the ask's tick: the pool take's sums above, at the same tick.
+    let bought = TakeEv {
+        key: market_key(1, 1),
+        taker: bob(),
+        buy: true,
+        count: 1,
+        base: 1_000,
+        quote: 2_346,
+        fee: 1,
+        fills: batch_fills(alice(), 9, &[(0, 0, 1_000)]),
+    };
+    chain.ok(&[vec![bought.ev()]]);
+    let claim = |order| intent(Action::Claim { order }, Funding::Wallet);
+    let none = ConfirmedBounds::default();
+    let slot = OrderRef::Slot {
+        version: VersionNo(1),
+        slot: Slot(9),
+    };
+    let main = build(&Overlay::new(&chain.state), &claim(slot), &none, &ctx())
+        .unwrap()
+        .main;
+    let Call::Book(BookCall::Op(MarketOp::Batch { p, .. })) = main else {
+        panic!("not a batch call: {main:?}");
+    };
+    assert_eq!((p.kind, p.slot), (BatchKind::Claim, Slot(9)));
+    for index in [0, 1, 2] {
+        let one = OrderRef::Batch {
             version: VersionNo(1),
             slot: Slot(9),
             index,
         };
         assert_eq!(
-            built(build(
-                &Overlay::new(&chain.state),
-                &claim(batch),
-                &none,
-                &ctx()
-            )),
-            Err(BuildError::NothingToDo)
+            build(&Overlay::new(&chain.state), &claim(one), &none, &ctx()).map(|_| ()),
+            Err(BuildError::Illegal(Illegal { parameter: "index" }))
         );
     }
+    let cancel = intent(Action::Cancel { order: slot }, Funding::Wallet);
+    assert_eq!(
+        build(&Overlay::new(&chain.state), &cancel, &none, &ctx()).map(|_| ()),
+        Err(BuildError::Illegal(Illegal { parameter: "kind" }))
+    );
 }
 
 /// Spec: TRANSACTIONS 2 ("Through a Broker clone", "Payouts": only a cancel or a claim settles by the release asked;
@@ -543,5 +609,30 @@ fn through_a_clone_only_a_cancel_or_a_claim_releases_to_the_wallet() {
     assert_eq!(*settlement, Some(Settlement::OwnerWallet));
 }
 
+/// Spec: TRANSACTIONS 3 ("Deadline": a router swap's deadline; one at or before the view's block time the router would
+/// revert, `Expired`), 1 (a router swap takes a deadline); BACKEND_API 1.5 (-1100, `deadline`)
+#[test]
+fn a_deadline_past_at_the_view_is_refused() {
+    let chain = worked();
+    let view = Overlay::new(&chain.state);
+    let now = chain.state.book().cursor().time;
+    let i = intent(
+        buy_quantity(1_111_000, OrderType::Market, None),
+        Funding::Wallet,
+    );
+    let at = |deadline| ConfirmedBounds {
+        deadline: Some(deadline),
+        ..take_bounds()
+    };
+    assert_eq!(
+        built(build(&view, &i, &at(now), &ctx())),
+        Err(BuildError::Illegal(Illegal {
+            parameter: "deadline"
+        }))
+    );
+    assert_eq!(built(build(&view, &i, &at(now + 1), &ctx())), Ok(()));
+}
+
+mod ladder;
 mod round_trip;
 mod unread;

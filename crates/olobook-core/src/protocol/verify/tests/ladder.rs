@@ -90,10 +90,10 @@ fn live(mask: u8) -> Facts {
     }
 }
 
-/// Spec: TRANSACTIONS 5 (check 5 on a ladder: a post or a replace naming exactly the intent's orders; check 8: each
-/// token's need is the sum of its new escrows, TRANSACTIONS 2's ladder row)
+/// Spec: TRANSACTIONS 5 (check 5 on a ladder: a post naming exactly the intent's orders, a replace not signed; check 8:
+/// each token's need is the sum of its new escrows, TRANSACTIONS 2's ladder row)
 #[test]
-fn a_ladders_post_and_replace() {
+fn a_ladders_post_and_no_replace() {
     let both = [Some(ask()), Some(bid()), None, None];
     let none = ConfirmedBounds::default();
     let post = check(
@@ -123,19 +123,20 @@ fn a_ladders_post_and_replace() {
         &[batch(BatchKind::Post, 0, more, Tag::default())],
     );
     assert_eq!(refused, param("batch orders"));
-    assert!(
+    // TRANSACTIONS 5: a replace is not signed (3, "Ladders": it costs every live sub-order its place in its queue).
+    assert_eq!(
         check(
             &ladder_intent(both, None),
             &none,
             &[batch(BatchKind::Replace, 0, both, current())]
-        )
-        .is_ok()
+        ),
+        Err(Refusal::Entry("a replace"))
     );
 }
 
 /// Spec: TRANSACTIONS 5 (check 5 on a ladder: a modify is signed only if the intent names its mask, the mask matches
-/// the calldata, and every index in the mask matches the intent, otherwise it is refused; a cancel of a slot the intent
-/// empties)
+/// the calldata, and every index in the mask matches the intent, otherwise it is refused; a cancel of the resting
+/// sub-orders less those the intent keeps, the intent's mask its mask when it names one), 3 ("Ladders")
 #[test]
 fn a_ladders_modify_and_cancel() {
     let none = ConfirmedBounds::default();
@@ -171,10 +172,23 @@ fn a_ladders_modify_and_cancel() {
     let cancel = [batch(BatchKind::Cancel, 0b11, [None; 4], current())];
     let emptying = ladder_intent([None; 4], None);
     assert!(verify_response(&emptying, &none, &live(0b11), &cancel).is_ok());
-    assert!(matches!(
+    // An intent that keeps both cancels neither.
+    assert_eq!(
         verify_response(&ladder_intent(both, None), &none, &live(0b11), &cancel),
-        Err(Refusal::Entry(_))
-    ));
+        param("mask")
+    );
+    // A partial cancel: the resting sub-orders less the one the intent keeps.
+    let partial = [batch(BatchKind::Cancel, 0b10, [None; 4], current())];
+    assert!(verify_response(&ladder_intent(dropped, None), &none, &live(0b11), &partial).is_ok());
+    assert_eq!(
+        verify_response(
+            &ladder_intent(dropped, Some(0b11)),
+            &none,
+            &live(0b11),
+            &partial
+        ),
+        param("mask")
+    );
 }
 
 /// Spec: TRANSACTIONS 5 (check 5: a ladder's parameters are the intent's, its slot among them: a post, a replace, a
@@ -235,7 +249,7 @@ fn a_ladder_cancel_cancels_exactly_the_live_orders() {
     assert!(verify_response(&emptying, &none, &live(0b0001), &only_first).is_ok());
     assert_eq!(
         check(&emptying, &none, &only_first),
-        Err(Refusal::Unverifiable("the slot's live sub-orders"))
+        Err(Refusal::Unverifiable("the slot's resting sub-orders"))
     );
 }
 

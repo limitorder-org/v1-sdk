@@ -51,6 +51,36 @@ async fn a_wrong_hash_loads_the_snapshot_again() {
     source.shutdown().await;
 }
 
+/// Spec: IS API 4.2 (an `/events` page refused `410 reload_snapshot`: load the snapshot again), 4.3 (then the stream
+/// after the last applied block); STATE.md 9.1: a connect refused while it catches up loads the snapshot once more and
+/// follows to the oracle's hash; none of the blocks it caught up with before it returned is sent as an event
+#[tokio::test]
+async fn a_connect_refused_while_it_catches_up_loads_the_snapshot_once_more() {
+    let mock = Mock::devnet(SNAPSHOT, EVENTS_UNTIL, Fault::None);
+    mock.events_gone.store(1, Relaxed);
+    let first_streamed = served()[EVENTS_UNTIL - SNAPSHOT - 1];
+    let source = connect_with(mock.clone(), |_| {}).await;
+    let mut events = source.subscribe();
+    let first = tokio::time::timeout(LONG, events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(first, SourceEvent::Block { number, .. } if number >= first_streamed),
+        "{first:?}"
+    );
+    reached(&source, &mock).await;
+    assert_eq!(
+        (
+            source.reloads(),
+            mock.snapshots.load(Relaxed),
+            source.status()
+        ),
+        (1, 2, SourceStatus::Following)
+    );
+    source.shutdown().await;
+}
+
 /// Spec: IS API 4.3 ("compare bookHash"); STATE.md 9.1 (a state whose hash differs is reloaded from the snapshot), 6
 /// (the journal undoes a block); BACKEND_API 1.4 (during a reload, reads keep the old view); a block that fails
 /// its hash is undone first (the state, and so every read, stays at the last block that passed its check); the

@@ -187,8 +187,32 @@ pub enum SignError {
     Unknown(String),
 }
 
-/// What sending a transaction through the SDK can fail with.
+impl SignError {
+    /// A definite refusal: the wallet did not sign, so what was taken for the request is given back (TRANSACTIONS 5,
+    /// "Release").
+    pub(crate) fn is_refusal(&self) -> bool {
+        match self {
+            Self::Rejected | Self::RefusedBeforeSigning(_) => true,
+            Self::Unknown(_) => false,
+        }
+    }
+}
+
+impl From<olobook_core::engine::build::BuildError> for SdkError {
+    fn from(error: olobook_core::engine::build::BuildError) -> Self {
+        match error {
+            olobook_core::engine::build::BuildError::Preview { missing } => Self::Preview {
+                missing: missing.into_iter().map(String::from).collect(),
+            },
+            other => Self::Build(other),
+        }
+    }
+}
+
+/// What sending a transaction through the SDK can fail with. New errors may come in a minor version: a caller's match
+/// keeps an arm for others.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum SdkError {
     /// The checks before signing refused it (TRANSACTIONS 5).
     #[error("refused: {0}")]
@@ -226,9 +250,17 @@ pub enum SdkError {
     /// The engine.
     #[error(transparent)]
     Engine(#[from] olobook_core::engine::EngineError),
-    /// The build rules.
+    /// The build rules, but for a preview.
     #[error(transparent)]
-    Build(#[from] olobook_core::engine::build::BuildError),
+    Build(olobook_core::engine::build::BuildError),
+    /// A build without a bound its request requires, so without transactions (TRANSACTIONS 1; BACKEND_API 3.6,
+    /// `missing`): every bound it lacks, in TRANSACTIONS 1's order, or a ladder's `mask`. Built again with them
+    /// confirmed, it is a build. A thick build's and a thin one's alike.
+    #[error("a preview: {missing:?} not confirmed")]
+    Preview {
+        /// The bounds missing.
+        missing: Vec<String>,
+    },
     /// A build asked of a view at or above `min_block` from a view below it: the backend's `409 not_synced`
     /// (BACKEND_API 1.4, 1.5: `-1007`, `details.syncedBlock`), or a thick client's followed state. Build again once the
     /// view has reached it (`IndexerSource::wait_for_block` in thick mode).
@@ -244,3 +276,6 @@ pub enum SdkError {
     #[error("a thin quote leaves out only the request's maker, not {0:?}")]
     UnsentExclude(std::collections::BTreeSet<Address>),
 }
+
+#[cfg(test)]
+mod tests;

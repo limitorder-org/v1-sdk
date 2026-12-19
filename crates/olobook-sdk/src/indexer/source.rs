@@ -195,7 +195,7 @@ struct Shared {
     options: IndexerOptions,
     config: DeploymentConfig,
     reloads: AtomicU64,
-    head: Mutex<Option<IndexerHead>>,
+    head: Head,
     status: Mutex<SourceStatus>,
 }
 
@@ -386,9 +386,14 @@ impl Heard {
     }
 }
 
-impl Shared {
+/// What the service last told of its deployment, kept apart from the state: a state caught up aside, which nobody
+/// reads yet, hears it too.
+#[derive(Default)]
+struct Head(Mutex<Option<IndexerHead>>);
+
+impl Head {
     fn hear(&self, heard: Heard) {
-        let mut head = self.head.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut head = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let now = Instant::now();
         match heard {
             Heard::Told {
@@ -414,6 +419,50 @@ impl Shared {
         }
     }
 
+    fn get(&self) -> Option<IndexerHead> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+/// A state its caller holds, caught up with `/events` pages until none follows or it trails the service's synced
+/// block by at most `lag` (IS API 4.2; 1.3: a page is read at its synced block, so one that ends there leaves none to
+/// follow): each page held to the state's generation and heard, its rollback and its blocks applied. It touches no
+/// shared state and sends no event: when the state is seen, and what is told of it, is its caller's.
+async fn caught_up(
+    client: &IndexerClient,
+    options: &IndexerOptions,
+    head: &Head,
+    lag: u64,
+    mut f: Followed,
+) -> Result<Followed, IndexerError> {
+    loop {
+        let cursor = *f.state.book().cursor();
+        let page = client
+            .events(cursor.block, cursor.hash, f.generation, options.page)
+            .await?;
+        if page.meta.generation != f.generation {
+            return Err(IndexerError::ReloadSnapshot);
+        }
+        head.hear(Heard::told(&page.meta));
+        if let Some((to_block, to_hash)) = page.rollback {
+            roll_back(&mut f, to_block, to_hash)?;
+        }
+        for block in &page.blocks {
+            apply(&mut f, block, options.check)?;
+        }
+        let at = f.state.book().cursor().block;
+        // Clamps at 0: a state past the service's synced block trails it by nothing.
+        let behind = page.meta.synced_block.saturating_sub(at);
+        if page.next.is_none() || behind <= lag {
+            return Ok(f);
+        }
+    }
+}
+
+impl Shared {
     fn send(&self, event: SourceEvent) {
         // No subscriber is no error: the event is for whoever listens.
         self.events.send(event).ok();
@@ -454,7 +503,8 @@ impl Shared {
             self.send(SourceEvent::Reloading { generation });
         }
         let fresh = load(&self.client, self.config, self.options.check).await?;
-        let fresh = self.caught_up(fresh).await?;
+        let lag = self.options.swap_lag;
+        let fresh = caught_up(&self.client, &self.options, &self.head, lag, fresh).await?;
         let (generation, block) = (fresh.generation, fresh.state.book().cursor().block);
         self.with(|f| {
             *f = fresh;
@@ -464,69 +514,6 @@ impl Shared {
         self.reloads.fetch_add(1, Ordering::Relaxed);
         self.send(SourceEvent::Reloaded { generation, block });
         Ok(())
-    }
-
-    /// A state loaded aside, caught up with `/events` pages until none follows or it trails the service's synced
-    /// block by at most `swap_lag` (IS API 4.2): no event is sent for its blocks.
-    async fn caught_up(&self, mut fresh: Followed) -> Result<Followed, IndexerError> {
-        loop {
-            let cursor = *fresh.state.book().cursor();
-            let page = self
-                .client
-                .events(
-                    cursor.block,
-                    cursor.hash,
-                    fresh.generation,
-                    self.options.page,
-                )
-                .await?;
-            if page.meta.generation != fresh.generation {
-                return Err(IndexerError::ReloadSnapshot);
-            }
-            self.hear(Heard::told(&page.meta));
-            if let Some((to_block, to_hash)) = page.rollback {
-                roll_back(&mut fresh, to_block, to_hash)?;
-            }
-            for block in &page.blocks {
-                apply(&mut fresh, block, self.options.check)?;
-            }
-            let at = fresh.state.book().cursor().block;
-            // Clamps at 0: a state past the service's synced block trails it by nothing.
-            let behind = page.meta.synced_block.saturating_sub(at);
-            if page.next.is_none() || behind <= self.options.swap_lag {
-                return Ok(fresh);
-            }
-        }
-    }
-
-    /// `/events` pages from the last applied block until none follows (IS API 4.2).
-    async fn catch_up(&self) -> Result<(), IndexerError> {
-        loop {
-            let (after, hash, generation) = self.resume()?;
-            let page = self
-                .client
-                .events(after, hash, generation, self.options.page)
-                .await?;
-            if page.meta.generation != generation {
-                return Err(IndexerError::ReloadSnapshot);
-            }
-            self.hear(Heard::told(&page.meta));
-            if let Some((to_block, to_hash)) = page.rollback {
-                self.with(|f| roll_back(f, to_block, to_hash))?;
-                self.send(SourceEvent::Rollback { to_block, to_hash });
-            }
-            for block in &page.blocks {
-                let output = self.with(|f| apply(f, block, self.options.check))?;
-                self.send(SourceEvent::Block {
-                    number: block.number,
-                    hash: block.hash,
-                    output: Arc::new(output),
-                });
-            }
-            if page.next.is_none() {
-                return Ok(());
-            }
-        }
     }
 
     /// One stream message.
@@ -544,7 +531,7 @@ impl Shared {
                 }
             }
             StreamMessage::Block(block) => {
-                self.hear(Heard::AtLeast(block.number));
+                self.head.hear(Heard::AtLeast(block.number));
                 let output = self.with(|f| apply(f, &block, self.options.check))?;
                 self.send(SourceEvent::Block {
                     number: block.number,
@@ -565,7 +552,7 @@ impl Shared {
                 chain_head,
                 synced_block,
                 status,
-            } => self.hear(Heard::Told {
+            } => self.head.hear(Heard::Told {
                 status,
                 chain_head,
                 synced_block,
@@ -669,8 +656,10 @@ impl Shared {
 
 impl IndexerSource {
     /// Connects: the service's versions checked, the deployment of `options.book` found and `client` pointed at its
-    /// path, the snapshot loaded, the events caught up, the stream followed. The path `client` was made with is
-    /// replaced by the one `/v1/info` lists for that deployment (IS API 1.7, 2.1): it is used only before then, and
+    /// path, the snapshot loaded and caught up with the events, the stream followed. The state is caught up before
+    /// anyone can read it or subscribe, so its catch-up sends no event; one whose pages it cannot follow loads the
+    /// snapshot again, once, and catches that up as a reload does. The path `client` was made with is replaced by the
+    /// one `/v1/info` lists for that deployment (IS API 1.7, 2.1): it is used only before then, and
     /// [`IndexerSource::api`] reads at the listed path.
     pub async fn connect(
         client: IndexerClient,
@@ -679,7 +668,18 @@ impl IndexerSource {
         let client = client.with_timeouts(options.timeouts)?;
         let (config, path) = deployment(&client, options.chain_id, options.book).await?;
         let client = client.at(path);
-        let followed = load(&client, config, options.check).await?;
+        let head = Head::default();
+        let loaded = load(&client, config, options.check).await?;
+        // No lag: up to the service's synced block, where no page follows.
+        let (followed, reloads) = match caught_up(&client, &options, &head, 0, loaded).await {
+            Ok(followed) => (followed, 0),
+            Err(IndexerError::ReloadSnapshot | IndexerError::HashMismatch { .. }) => {
+                let loaded = load(&client, config, options.check).await?;
+                let lag = options.swap_lag;
+                (caught_up(&client, &options, &head, lag, loaded).await?, 1)
+            }
+            Err(other) => return Err(other),
+        };
         let (events, _) = broadcast::channel(1_024);
         let shared = Arc::new(Shared {
             followed: RwLock::new(followed),
@@ -687,17 +687,10 @@ impl IndexerSource {
             client,
             options,
             config,
-            reloads: AtomicU64::new(0),
-            head: Mutex::new(None),
+            reloads: AtomicU64::new(reloads),
+            head,
             status: Mutex::new(SourceStatus::Following),
         });
-        match shared.catch_up().await {
-            Ok(()) => {}
-            Err(IndexerError::ReloadSnapshot | IndexerError::HashMismatch { .. }) => {
-                shared.reload().await?;
-            }
-            Err(other) => return Err(other),
-        }
         let (stop, receiver) = watch::channel(false);
         let task = tokio::spawn(Arc::clone(&shared).run(receiver));
         Ok(Self { shared, stop, task })
@@ -751,11 +744,7 @@ impl IndexerSource {
     /// first `/events` page or heartbeat (IS API 1.3, 4.3). The values for a readiness rule (BACKEND_API 1.7),
     /// which is the reader's: the source decides nothing by them.
     pub fn indexer_head(&self) -> Option<IndexerHead> {
-        self.shared
-            .head
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        self.shared.head.get()
     }
 
     /// The state's changes, as they happen.
@@ -782,5 +771,7 @@ impl IndexerSource {
 
 mod wait;
 
+#[cfg(test)]
+mod test_support;
 #[cfg(test)]
 mod tests;

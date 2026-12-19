@@ -1,7 +1,8 @@
 //! A mock backend for the thin examples (tests/examples.rs) and the typed reads (tests/backend.rs), on 127.0.0.1
 //! (CONTRIBUTING.md R28): `/v1/info` (BACKEND_API 1.1) and the reads under the chain's path, each answered in its
 //! section's shape (1.2-1.4, 2, 3.4, 4.3-4.5, 5.1, 5.3, 5.4) for one market at one block, the builds (3.6: one main
-//! transaction, or `409 not_synced` to a `minBlock` above that block, 1.4, 1.5), and the WebSocket (6): a
+//! transaction, or the transactions a test gives, or `409 not_synced` to a `minBlock` above that block, 1.4, 1.5), and
+//! the WebSocket (6): a
 //! subscription's reply, one trade and one depth change above that block. The wallet holds a bid of its own and two
 //! Broker clones, one of them hosting a Flip to Make pair whose ask leg filled in part; another wallet's orders rest at
 //! the best ask. `depth` answers each level's orders when asked, and `trades` its pages, newest first or oldest first.
@@ -33,6 +34,12 @@ pub(crate) struct Backend {
     /// Fields `/v1/info` adds to the chain, over its own (its contracts, say, or a `generation` of `null`); none by
     /// default, as a backend that lists no contracts.
     pub(crate) chain: Mutex<serde_json::Map<String, Value>>,
+    /// The bounds every build lacks, when some: each build is then a preview naming them (BACKEND_API 3.6); none by
+    /// default.
+    pub(crate) missing: Mutex<Option<Vec<&'static str>>>,
+    /// The transactions every build answers, in BACKEND_API 3.6's shape, when a test gives some; one main transaction
+    /// to the book by default.
+    pub(crate) transactions: Mutex<Option<Value>>,
 }
 
 impl Backend {
@@ -455,7 +462,8 @@ async fn stream(mut socket: WebSocket) {
 }
 
 /// A build (BACKEND_API 3.6) at the mock's block: `409 not_synced` (1.4, 1.5: `-1007`, `details.syncedBlock`) when its
-/// `minBlock` is above it, else one main transaction to the book, whatever the body asked.
+/// `minBlock` is above it, else a preview naming the mock's missing bounds when it has some, else the transactions the
+/// test gave, or one main transaction to the book, whatever the body asked.
 async fn build(State(backend): State<Arc<Backend>>, uri: Uri) -> Response {
     backend.record(&uri);
     let min_block = uri.query().and_then(|q| {
@@ -468,13 +476,24 @@ async fn build(State(backend): State<Arc<Backend>>, uri: Uri) -> Response {
             json!({ "code": -1007, "msg": "not_synced", "details": { "syncedBlock": BLOCK } });
         return (StatusCode::CONFLICT, axum::Json(body)).into_response();
     }
-    axum::Json(json!({
-        "view": view(),
-        "transactions": [{
+    if let Some(missing) = backend.missing.lock().unwrap().clone() {
+        return axum::Json(json!({
+            "view": view(), "transactions": null, "enforced": null, "estimated": null, "simulation": null,
+            "simulationSkipped": null, "intent": {}, "missing": missing,
+        }))
+        .into_response();
+    }
+    let transactions = backend.transactions.lock().unwrap().clone().unwrap_or_else(|| {
+        json!([{
             "kind": "main", "chainId": CHAIN, "from": format!("0x{:040x}", 0xc), "to": format!("0x{:040x}", BOOK),
             "value": "0", "data": "0x00",
-        }],
+        }])
+    });
+    axum::Json(json!({
+        "view": view(),
+        "transactions": transactions,
         "enforced": null, "estimated": null, "simulation": null, "simulationSkipped": null, "intent": {},
+        "missing": [],
     }))
     .into_response()
 }

@@ -16,13 +16,15 @@
 
 mod held;
 
-pub(crate) use held::{Held, Spend, Underived, enforced, take_bounds};
+pub(crate) use held::{
+    Held, Spend, Underived, batch_escrows, enforced, escrow, rest_buy_max_in, take_bounds,
+};
 
 use alloy_primitives::U256;
+use std::collections::BTreeSet;
 
-use crate::protocol::intent::{
-    Action, Amount, ConfirmedBounds, Funding, Illegal, Intent, Row, Side,
-};
+use crate::protocol::ids::TokenId;
+use crate::protocol::intent::{Action, ConfirmedBounds, Fixed, Funding, Illegal, Intent, Row};
 
 /// How a request reads one bound (TRANSACTIONS 1's table).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,31 +35,6 @@ pub(crate) enum Read {
     Optional,
     /// Refused when given, never built or signed as if it were absent.
     Unread,
-}
-
-/// The amount a take fixes, and so the one rounding bound it reads (BACKEND_API 3.2, 3.5).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Fixed {
-    /// A sell of `quantity`: exact in, maxUnsold.
-    BaseIn(U256),
-    /// A buy of `quantity`: exact out, maxExtraOut.
-    BaseOut(U256),
-    /// A buy for `quoteOrderQty`: exact in, maxUnspent.
-    QuoteIn(U256),
-    /// A sell for `quoteOrderQty`: exact out, maxExtraOut.
-    QuoteOut(U256),
-}
-
-impl Fixed {
-    /// The amount a request of `side` fixes.
-    pub(crate) fn of(side: Side, amount: Amount) -> Self {
-        match (side, amount) {
-            (Side::Buy, Amount::Quantity(x)) => Self::BaseOut(x),
-            (Side::Buy, Amount::QuoteOrderQty(q)) => Self::QuoteIn(q),
-            (Side::Sell, Amount::Quantity(x)) => Self::BaseIn(x),
-            (Side::Sell, Amount::QuoteOrderQty(x)) => Self::QuoteOut(x),
-        }
-    }
 }
 
 /// The bounds a request reads (TRANSACTIONS 1's table).
@@ -137,25 +114,88 @@ pub(crate) fn pulls(intent: &Intent) -> bool {
     }
 }
 
+/// Whether a hard `minOut` on `output` is refused because the token takes a fee on transfer (TRANSACTIONS 2, "Output
+/// tokens that take a fee on transfer"): only its nominal amount is enforced. The builder and the checks before signing
+/// both ask it, each of the list it was given.
+pub(crate) fn fee_on_transfer_refuses(
+    output: TokenId,
+    min_out: U256,
+    fee_on_transfer: &BTreeSet<TokenId>,
+) -> bool {
+    fee_on_transfer.contains(&output) && !min_out.is_zero()
+}
+
 /// A confirmed bound the call does not meet (TRANSACTIONS 1; 5, check 6), named as the request names it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Mismatch {
-    /// A bound the request requires that the user did not confirm.
-    Missing(&'static str),
+    /// The bounds the request requires that the user did not confirm, every one, in TRANSACTIONS 1's order.
+    Missing(Vec<&'static str>),
     /// A bound the user confirmed that the request does not read, or that the call does not bound.
     Unenforceable(&'static str),
     /// A bound the call goes past.
     Exceeded(&'static str),
 }
 
-/// A bound's confirmed value as the request reads it: refused when required and absent or unread and given.
-fn read<T>(name: &'static str, how: Read, confirmed: Option<T>) -> Result<Option<T>, Mismatch> {
-    match (how, confirmed) {
-        (Read::Required, None) => Err(Mismatch::Missing(name)),
-        (Read::Unread, Some(_)) => Err(Mismatch::Unenforceable(name)),
-        (Read::Optional | Read::Unread, None) => Ok(None),
-        (Read::Required | Read::Optional, Some(value)) => Ok(Some(value)),
+/// Every bound by its name, how the request reads it, and whether the user confirmed it.
+fn each(reads: &Reads, confirmed: &ConfirmedBounds) -> [(&'static str, Read, bool); 7] {
+    let rounding = |name: &'static str| {
+        if reads.rounding.map(Fixed::rounding_bound) == Some(name) {
+            Read::Required
+        } else {
+            Read::Unread
+        }
+    };
+    [
+        (
+            "limitTick",
+            reads.limit_tick,
+            confirmed.limit_tick.is_some(),
+        ),
+        ("maxIn", reads.max_in, confirmed.max_in.is_some()),
+        ("minOut", reads.min_out, confirmed.min_out.is_some()),
+        ("deadline", reads.deadline, confirmed.deadline.is_some()),
+        (
+            "maxExtraOut",
+            rounding("maxExtraOut"),
+            confirmed.max_extra_out.is_some(),
+        ),
+        (
+            "maxUnspent",
+            rounding("maxUnspent"),
+            confirmed.max_unspent.is_some(),
+        ),
+        (
+            "maxUnsold",
+            rounding("maxUnsold"),
+            confirmed.max_unsold.is_some(),
+        ),
+    ]
+}
+
+/// The bounds the user confirmed against those the request reads, before anything of the call is read: a bound it
+/// does not read, given, is unenforceable, whatever else the request lacks; then a bound it requires, absent, is
+/// missing (TRANSACTIONS 1).
+pub(crate) fn given(reads: &Reads, confirmed: &ConfirmedBounds) -> Result<(), Mismatch> {
+    let bounds = each(reads, confirmed);
+    if let Some((name, ..)) = bounds
+        .iter()
+        .find(|(_, how, set)| *how == Read::Unread && *set)
+    {
+        return Err(Mismatch::Unenforceable(name));
     }
+    let mut missing: Vec<&'static str> = bounds
+        .iter()
+        .filter(|(_, how, set)| *how == Read::Required && !*set)
+        .map(|(name, ..)| *name)
+        .collect();
+    // A take fills the version the user confirmed (TRANSACTIONS 1: no constraint, yet required of every take).
+    if reads.rounding.is_some() && confirmed.version.is_none() {
+        missing.push("version");
+    }
+    if !missing.is_empty() {
+        return Err(Mismatch::Missing(missing));
+    }
+    Ok(())
 }
 
 fn within(ok: bool, name: &'static str) -> Result<(), Mismatch> {
@@ -166,82 +206,66 @@ fn within(ok: bool, name: &'static str) -> Result<(), Mismatch> {
     }
 }
 
-/// Every bound `confirmed` holds against what the chain enforces of the call, `held`, as `reads` reads them: the
-/// worst tick within `limitTick` (a buy's at or below it, a sell's at or above it); the most the call can spend at most
-/// `maxIn`, which bounds one token, so a call that can spend two has none (TRANSACTIONS 1); the least it receives at
-/// least `minOut`; the router's deadline at most the user's; and the rounding BACKEND_API 3.5 names for the take.
+/// Every bound `confirmed` holds against what the chain enforces of the call, `held`, as `reads` reads them ([`given`]
+/// first): the worst tick within `limitTick` (a buy's at or below it, a sell's at or above it); the most the call can
+/// spend at most `maxIn`, which bounds one token, so a call that can spend two has none (TRANSACTIONS 1); the least it
+/// receives at least `minOut`; the router's deadline at most the user's; and the rounding BACKEND_API 3.5 names for
+/// the take, refused by that bound's name.
 pub(crate) fn compare(
     reads: &Reads,
     confirmed: &ConfirmedBounds,
     held: &Held,
 ) -> Result<(), Mismatch> {
-    if let Some(limit) = read("limitTick", reads.limit_tick, confirmed.limit_tick)? {
+    given(reads, confirmed)?;
+    if let Some(limit) = confirmed.limit_tick {
         let (tick, buy) = held.limit.ok_or(Mismatch::Unenforceable("limitTick"))?;
         within(if buy { tick <= limit } else { tick >= limit }, "limitTick")?;
     }
-    if let Some(max_in) = read("maxIn", reads.max_in, confirmed.max_in)? {
+    if let Some(max_in) = confirmed.max_in {
         let spent = held.spend.one().ok_or(Mismatch::Unenforceable("maxIn"))?;
         within(spent <= max_in, "maxIn")?;
     }
-    if let Some(min_out) = read("minOut", reads.min_out, confirmed.min_out)? {
+    if let Some(min_out) = confirmed.min_out {
         let least = held.min_out.ok_or(Mismatch::Unenforceable("minOut"))?;
         within(least >= min_out, "minOut")?;
     }
-    if let Some(deadline) = read("deadline", reads.deadline, confirmed.deadline)? {
+    if let Some(deadline) = confirmed.deadline {
         let at = held.deadline.ok_or(Mismatch::Unenforceable("deadline"))?;
         within(at <= deadline, "deadline")?;
     }
-    rounding(reads.rounding, confirmed, held)
+    match reads.rounding {
+        Some(fixed) => rounding(fixed, confirmed, held),
+        None => Ok(()),
+    }
 }
 
-/// BACKEND_API 3.5's rounding: exact out `X ≤ A ≤ X + maxExtraOut` and with FOK `maxLeft ≤ A − X`; a quote buy `A ≤ Q`
-/// and with FOK `A − maxLeft ≥ Q − maxUnspent`; a base sell `A ≤ X`, `X − A ≤ maxUnsold` and with FOK `maxLeft = 0`.
-/// The two bounds the take does not name, and all three for a request that takes no fixed amount, are unread.
-fn rounding(
-    fixed: Option<Fixed>,
-    confirmed: &ConfirmedBounds,
-    held: &Held,
-) -> Result<(), Mismatch> {
-    let named = |name: &'static str| {
-        let reads_it = match fixed {
-            Some(Fixed::BaseOut(_) | Fixed::QuoteOut(_)) => name == "maxExtraOut",
-            Some(Fixed::QuoteIn(_)) => name == "maxUnspent",
-            Some(Fixed::BaseIn(_)) => name == "maxUnsold",
-            None => false,
-        };
-        if reads_it {
-            Read::Required
-        } else {
-            Read::Unread
-        }
-    };
-    let extra = read("maxExtraOut", named("maxExtraOut"), confirmed.max_extra_out)?;
-    let unspent = read("maxUnspent", named("maxUnspent"), confirmed.max_unspent)?;
-    let unsold = read("maxUnsold", named("maxUnsold"), confirmed.max_unsold)?;
-    let Some(fixed) = fixed else {
-        return Ok(());
-    };
-    let take = held.take.ok_or(Mismatch::Unenforceable("rounding"))?;
+/// BACKEND_API 3.5's rounding, its bound confirmed ([`given`]): exact out `X ≤ A ≤ X + maxExtraOut` and with FOK
+/// `maxLeft ≤ A − X`; a quote buy `A ≤ Q` and with FOK `A − maxLeft ≥ Q − maxUnspent`; a base sell `A ≤ X`, `X − A ≤
+/// maxUnsold` and with FOK `maxLeft = 0`.
+fn rounding(fixed: Fixed, confirmed: &ConfirmedBounds, held: &Held) -> Result<(), Mismatch> {
+    let name = fixed.rounding_bound();
+    let take = held.take.ok_or(Mismatch::Unenforceable(name))?;
     let (a, left) = (take.amount, take.max_left);
-    let ok = match (fixed, extra, unspent, unsold) {
-        (Fixed::BaseOut(x) | Fixed::QuoteOut(x), Some(extra), _, _) => {
+    let ok = match fixed {
+        Fixed::BaseOut(x) | Fixed::QuoteOut(x) => {
+            let extra = confirmed
+                .max_extra_out
+                .ok_or(Mismatch::Missing(vec![name]))?;
             // a ≥ x is checked before each difference.
             a >= x && a.saturating_sub(x) <= extra && (!take.fok || left <= a.saturating_sub(x))
         }
-        (Fixed::QuoteIn(q), _, Some(unspent), _) => {
+        Fixed::QuoteIn(q) => {
+            let unspent = confirmed.max_unspent.ok_or(Mismatch::Missing(vec![name]))?;
             // Clamps at 0: a tolerance past A, or an unspent bound past Q, asks less, never more.
             a <= q && (!take.fok || a.saturating_sub(left) >= q.saturating_sub(unspent))
         }
-        (Fixed::BaseIn(x), _, _, Some(unsold)) => {
+        Fixed::BaseIn(x) => {
+            let unsold = confirmed.max_unsold.ok_or(Mismatch::Missing(vec![name]))?;
             // a ≤ x is checked before the difference.
             a <= x && x.saturating_sub(a) <= unsold && (!take.fok || left.is_zero())
         }
-        // `read` above refused each required bound absent.
-        (Fixed::BaseOut(_) | Fixed::QuoteOut(_), None, _, _)
-        | (Fixed::QuoteIn(_), _, None, _)
-        | (Fixed::BaseIn(_), _, _, None) => false,
     };
-    within(ok, "rounding")
+    within(ok, name)
 }
 
 #[cfg(test)]

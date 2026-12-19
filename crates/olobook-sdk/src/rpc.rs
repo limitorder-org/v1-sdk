@@ -347,6 +347,18 @@ impl Rpc {
         )
     }
 
+    /// `eth_getTransactionCount` at `pending`: the sender's transactions the node knows of, mined or in its pool.
+    pub(crate) async fn pending_nonce(&self, address: Address) -> Result<u64, RpcError> {
+        small(
+            &self
+                .request(
+                    "eth_getTransactionCount",
+                    json!([wire::write_address(address), "pending"]),
+                )
+                .await?,
+        )
+    }
+
     /// `eth_gasPrice` and `eth_maxPriorityFeePerGas`.
     pub async fn fees(&self) -> Result<(u128, u128), RpcError> {
         let price = quantity(&self.request("eth_gasPrice", json!([])).await?)?;

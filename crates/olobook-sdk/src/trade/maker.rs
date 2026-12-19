@@ -112,8 +112,9 @@ impl<'a> Maker<'a> {
         intent
     }
 
-    /// A slot's whole new content, up to four orders by index; `mask` the indices a modify changes (a thin SDK signs a
-    /// modify only for an intent that names it).
+    /// A slot's whole new content, up to four orders by index; `mask` the indices its call acts on, a post's orders, a
+    /// cancel's sub-orders or a modify's changed indices (TRANSACTIONS 3, "Ladders": a modify requires it, and a thin
+    /// SDK signs a modify only for an intent that names it).
     pub fn ladder(
         &self,
         from: Address,

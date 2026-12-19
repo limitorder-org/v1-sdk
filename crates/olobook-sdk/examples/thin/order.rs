@@ -39,6 +39,7 @@ use olobook_sdk::facts::ChainConfig;
 use olobook_sdk::rpc::Rpc;
 use olobook_sdk::signer::Signer;
 use olobook_sdk::trade::{Client, Mode};
+use std::collections::BTreeSet;
 
 /// Where the developer docs list each chain's contracts.
 const SUPPORTED_NETWORKS: &str = "https://docs.limitorder.org/resources/supported-networks";
@@ -81,6 +82,8 @@ pub(crate) fn contracts(
         weth: var("OLO_WETH_ID")
             .map(|id| id.parse().map(TokenId))
             .transpose()?,
+        // A LIMIT_MAKER has no minOut to refuse on a fee-on-transfer token.
+        fee_on_transfer: BTreeSet::new(),
     })
 }
 

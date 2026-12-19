@@ -1,7 +1,9 @@
 //! One confirmation, one main transaction (TRANSACTIONS 5): the user's confirmed bounds authorize one main. A
 //! confirmation is `unspent`, `reserved` (one main is with the wallet) or `spent` (a main may have been signed). The SDK
-//! reserves it in one atomic compare-and-set before a main reaches the wallet; a signature or a hash spends it; only a
-//! definite refusal (the user's 4001, a refusal before signing) releases it; any other outcome spends it.
+//! reserves it in one atomic compare-and-set right before a main reaches the wallet, once every read of the node is
+//! done and with nothing to wait for in between (`crate::send`), so a reservation is only ever held while the wallet
+//! has the main; a signature or a hash spends it; only a definite refusal (the user's 4001, a refusal before signing)
+//! releases it; any other outcome spends it, a reservation dropped unsettled, while the wallet had the main, included.
 
 use olobook_core::protocol::intent::{ConfirmedBounds, Intent};
 use std::sync::Arc;
@@ -85,10 +87,7 @@ impl Reservation {
 
     /// The wallet's outcome: a definite refusal releases the confirmation, anything else spends it.
     pub fn settle(mut self, outcome: &SignError) {
-        let next = match outcome {
-            SignError::Rejected | SignError::RefusedBeforeSigning(_) => UNSPENT,
-            SignError::Unknown(_) => SPENT,
-        };
+        let next = if outcome.is_refusal() { UNSPENT } else { SPENT };
         self.state.store(next, Ordering::SeqCst);
         self.settled = true;
     }
@@ -97,7 +96,7 @@ impl Reservation {
 impl Drop for Reservation {
     fn drop(&mut self) {
         if !self.settled {
-            // An outcome nobody placed: the wallet may have signed.
+            // An outcome nobody placed, the send dropped while the wallet had the main: it may have signed.
             self.state.store(SPENT, Ordering::SeqCst);
         }
     }

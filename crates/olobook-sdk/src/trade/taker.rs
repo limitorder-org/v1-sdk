@@ -127,7 +127,9 @@ impl<'a> Taker<'a> {
 
     /// A quote of `req` for `maker`, whose orders it leaves out as the build does (thick: the engine's, the maker
     /// added to `req.exclude`; thin: the backend's, `funding`, `slippage_bps` and the maker its parameters, refused
-    /// with [`SdkError::UnsentExclude`] when `req.exclude` names any other maker).
+    /// with [`SdkError::UnsentExclude`] when `req.exclude` names any other maker, and with [`SdkError::MissingFact`]
+    /// when `req` names a limit or a version, which the backend's quote takes none of: it picks its version and
+    /// suggests its limit, BACKEND_API 3.4).
     pub async fn quote(
         &self,
         req: &TakeRequest,
@@ -146,6 +148,11 @@ impl<'a> Taker<'a> {
                 )))
             }
             Mode::Thin { backend } => {
+                if req.limit_tick.is_some() || req.version.is_some() {
+                    return Err(SdkError::MissingFact(
+                        "a quote within a limit or of one version needs the followed state (thick mode)",
+                    ));
+                }
                 let others = unsent(&req.exclude, maker);
                 if !others.is_empty() {
                     return Err(SdkError::UnsentExclude(others));

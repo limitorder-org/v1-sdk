@@ -322,10 +322,12 @@ fn a_changed_level_is_a_modify_and_a_dropped_one_a_cancel() {
     assert_eq!(empty.calls[0].params.mask, 0b11);
 }
 
-/// Spec: OLO_INDEXING 6 ("replace (a new side, or most levels new)"; a modify cannot empty a sub-order, so levels
-/// dropped with changes take a replace); 3 (a replace settles every live sub-order and rests the named ones)
+/// Spec: TRANSACTIONS 3 ("Ladders": a change of side is a modify, which settles a sub-order on its old side and rests
+/// it on its new one, core OloBookBatches; most levels new is a modify of those levels; drops with changes two calls,
+/// the cancel first; never a replace, which costs every live sub-order its place in its queue); OLO_INDEXING 3 (a
+/// modify rests each order its mask names on that order's side)
 #[test]
-fn a_new_side_or_most_levels_new_is_a_replace() {
+fn a_new_side_or_most_levels_new_is_a_modify_and_drops_with_changes_two_calls() {
     let mut chain = market(50);
     post(
         &mut chain,
@@ -339,6 +341,12 @@ fn a_new_side_or_most_levels_new_is_a_replace() {
         ],
     );
     let view = Overlay::new(&chain.state);
+    let kinds = |p: &SlotPlan| -> Vec<(BatchKind, u8)> {
+        p.calls
+            .iter()
+            .map(|c| (c.params.kind, c.params.mask))
+            .collect()
+    };
     let flip = plan(
         &view,
         &request([
@@ -349,7 +357,7 @@ fn a_new_side_or_most_levels_new_is_a_replace() {
         ]),
     )
     .unwrap();
-    assert_eq!(flip.calls[0].params.kind, BatchKind::Replace);
+    assert_eq!(kinds(&flip), vec![(BatchKind::Modify, 0b10)]);
     let most = plan(
         &view,
         &request([
@@ -360,13 +368,16 @@ fn a_new_side_or_most_levels_new_is_a_replace() {
         ]),
     )
     .unwrap();
-    assert_eq!(most.calls[0].params.kind, BatchKind::Replace);
-    let both = plan(
+    assert_eq!(kinds(&most), vec![(BatchKind::Modify, 0b11)]);
+    let mixed = plan(
         &view,
         &request([order(ASK7, false, 9_000_000), None, None, None]),
     )
     .unwrap();
-    assert_eq!(both.calls[0].params.kind, BatchKind::Replace);
+    assert_eq!(
+        kinds(&mixed),
+        vec![(BatchKind::Cancel, 0b10), (BatchKind::Modify, 0b01)]
+    );
 }
 
 /// Spec: OLO_INDEXING 6 ("A slot resting in an older version can only be cancelled or claimed there (its tag); its
@@ -405,4 +416,51 @@ fn a_slot_of_an_older_version_moves_by_a_cancel_and_a_post() {
         (p.calls[1].version, p.calls[1].params.kind),
         ((MarketId(1), VersionNo(2)), BatchKind::Post)
     );
+}
+
+/// Spec: TRANSACTIONS 3 ("Ladders": indices dropped and none changed, a cancel of exactly the dropped ones, the others
+/// left as they are); OLO_INDEXING 1.2 (minQuote holds an order a call rests: a kept sub-order is rested by none) and 3
+/// (a buy's quote, the exact sum rounded up, here 9,500,000 × 1 exactly, and its fee ceil(9,500,000 × 50 / 10^6) = 475)
+#[test]
+fn a_kept_sub_order_below_min_quote_does_not_refuse_a_cancel_of_its_neighbour() {
+    let one = Tick(34_200_000);
+    let mut chain = crate::derived::fixtures::listed_as(Config {
+        min_quote: 1_000_000,
+        ..crate::derived::fixtures::market_config(1, 1, 2, 50)
+    });
+    post(
+        &mut chain,
+        bob(),
+        7,
+        [
+            Some((one.0, false, u(10_000_000))),
+            Some((one.0 + 1, false, u(10_000_000))),
+            None,
+            None,
+        ],
+    );
+    let bought = TakeEv {
+        key: market_key(1, 1),
+        taker: alice(),
+        buy: true,
+        count: 1,
+        base: 9_500_000,
+        quote: 9_500_000,
+        fee: 475,
+        fills: batch_fills(bob(), 7, &[(0, 0, 9_500_000)]),
+    };
+    chain.ok(&[vec![bought.ev()]]);
+    // 500,000 base left at P 1: worth 500,000 quote, below minQuote.
+    let p = plan(
+        &Overlay::new(&chain.state),
+        &request([order(one, false, 500_000), None, None, None]),
+    )
+    .unwrap();
+    let kinds: Vec<(BatchKind, u8)> = p
+        .calls
+        .iter()
+        .map(|c| (c.params.kind, c.params.mask))
+        .collect();
+    assert_eq!(kinds, vec![(BatchKind::Cancel, 0b10)]);
+    assert_eq!((p.escrow_base, p.escrow_quote), (U256::ZERO, U256::ZERO));
 }

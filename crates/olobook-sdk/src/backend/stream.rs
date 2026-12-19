@@ -36,7 +36,8 @@ const LONGEST_WAIT: Duration = Duration::from_secs(30);
 /// opened again, as the server drops a connection that fell behind its messages (6, "Closes", 1013).
 const HELD: usize = 1_000;
 
-/// The close code of a connection that fell behind its messages (BACKEND_API 6, "Closes").
+/// The close code of a connection that fell behind its messages or those of its chain's state, or whose task could not
+/// make a message of one of its streams (BACKEND_API 6, "Closes"): the client reconnects like for any close.
 const FELL_BEHIND: u16 = 1013;
 
 /// A stream of BACKEND_API 6.

@@ -5,7 +5,8 @@ use alloy_primitives::Address;
 
 use super::*;
 use crate::protocol::ids::{MarketId, Pos, Tick, VersionNo};
-use crate::protocol::intent::{ApprovalMode, OrderRef, OrderType, TimeInForce};
+use crate::protocol::intent::{Amount, ApprovalMode, OrderRef, OrderType, Side, TimeInForce};
+use alloy_primitives::U256;
 
 fn u(v: u64) -> U256 {
     U256::from(v)
@@ -162,7 +163,7 @@ fn a_confirmed_bound_is_missing_unread_exceeded_or_met() {
     );
     assert_eq!(
         compare(&limit, &ConfirmedBounds::default(), &bid),
-        Err(Mismatch::Missing("limitTick"))
+        Err(Mismatch::Missing(vec!["limitTick"]))
     );
     let min_out = ConfirmedBounds {
         min_out: Some(U256::ZERO),
@@ -236,16 +237,17 @@ fn a_take_reads_its_one_rounding() {
     };
     let extra = |v: u64| ConfirmedBounds {
         max_extra_out: Some(u(v)),
+        version: Some(VersionNo(1)),
         ..ConfirmedBounds::default()
     };
     assert_eq!(compare(&reads, &extra(9_000), &take), Ok(()));
     assert_eq!(
         compare(&reads, &extra(8_999), &take),
-        Err(Mismatch::Exceeded("rounding"))
+        Err(Mismatch::Exceeded("maxExtraOut"))
     );
     assert_eq!(
         compare(&reads, &ConfirmedBounds::default(), &take),
-        Err(Mismatch::Missing("maxExtraOut"))
+        Err(Mismatch::Missing(vec!["maxExtraOut", "version"]))
     );
     let both = ConfirmedBounds {
         max_unsold: Some(U256::ZERO),
@@ -271,6 +273,7 @@ fn a_base_sell_never_sells_more_than_its_quantity() {
     };
     let bounds = ConfirmedBounds {
         max_unsold: Some(u(10_000)),
+        version: Some(VersionNo(1)),
         ..ConfirmedBounds::default()
     };
     let sell = |a: U256| {
@@ -293,6 +296,6 @@ fn a_base_sell_never_sells_more_than_its_quantity() {
     };
     assert_eq!(sell(x), Ok(()));
     assert_eq!(sell(u(990_000)), Ok(()));
-    assert_eq!(sell(u(1_000_001)), Err(Mismatch::Exceeded("rounding")));
-    assert_eq!(sell(u(989_999)), Err(Mismatch::Exceeded("rounding")));
+    assert_eq!(sell(u(1_000_001)), Err(Mismatch::Exceeded("maxUnsold")));
+    assert_eq!(sell(u(989_999)), Err(Mismatch::Exceeded("maxUnsold")));
 }

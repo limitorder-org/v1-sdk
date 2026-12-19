@@ -73,6 +73,7 @@ fn facts() -> Facts {
         order_side: None,
         live_mask: None,
         older: None,
+        fee_on_transfer: BTreeSet::new(),
         now: 1_000,
     }
 }

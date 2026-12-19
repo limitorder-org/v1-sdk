@@ -2,12 +2,18 @@
 //! snapped to the spacing (bids down, asks up) and clamped to the maker ticks, and a limit price's maker tick the same
 //! way, a buy's at or below the price and a sell's at or above it, and none where the clamp would cross it (BACKEND_API
 //! 1.2, 3.4); a size stored as `toUnits` of it, worth minQuote at its tick, escrowed whole (an ask's stored base, a
-//! bid's `quoteUp(stored, t)`); and the call that turns a slot into its next content: a post when nothing is live in
-//! the current version, a cancel there and a post here when the slot rests in an older version, else a replace (a live
-//! sub-order on a new side, most levels new, or levels dropped together with changes, which a modify cannot do), a
-//! modify of the changed levels, a cancel of the dropped ones, or nothing. "Most levels new" is read as more than half
-//! of the levels the slot will hold, the levels compared index by index (the reference implementation's convention),
-//! each on its own side (OLO_INDEXING 3, mixed sides).
+//! bid's `quoteUp(stored, t)`); and the calls that turn a slot into its next content (TRANSACTIONS 3, "Ladders"), the
+//! levels compared index by index with the sub-orders resting there, each on its own side (OLO_INDEXING 3, mixed
+//! sides): a post when the slot is empty in the current version, no sub-order there resting or filled whole (the book
+//! counts one filled whole live until a claim pays it: `SlotBusy`); a cancel there and the rest here when the slot
+//! rests in an older version, a sub-order there with open units (sub-orders filled whole there hold nothing of the
+//! current version, whose slot the book keys by its own market word); a cancel of every resting sub-order when the
+//! slot is to hold none; else a modify of the changed levels (a change of side among them: a modify settles a sub-order
+//! on its old side and rests it on its new one, core `OloBookBatches`), a cancel of the dropped ones, both when it does
+//! both (two calls, the cancel first), or nothing.
+//! It never makes a replace, which would cost every live sub-order its place in its tick's queue; the reference
+//! implementation's convention, a replace when a sub-order changes side or most levels change, is not followed
+//! (`spec-pin.toml`, `[olo_indexing]`).
 
 use alloy_primitives::{Address, U256};
 
@@ -19,9 +25,9 @@ use crate::engine::error::EngineError;
 use crate::engine::overlay::{Overlay, slot_key};
 use crate::protocol::amount::pow10;
 use crate::protocol::batch_word::BatchKind;
+use crate::protocol::enforce::batch_escrows;
 use crate::protocol::grid::{
-    MAX_TICK, MIN_MAKER_TICK, Stored, meets_min_quote, quote_up, snap, tick_at_or_above,
-    tick_at_or_below,
+    MAX_TICK, MIN_MAKER_TICK, Stored, meets_min_quote, snap, tick_at_or_above, tick_at_or_below,
 };
 use crate::protocol::ids::{MarketId, Slot, Tick, VersionNo};
 use crate::protocol::intent::LadderOrder;
@@ -196,36 +202,20 @@ fn mask_of(orders: &[Option<LadderOrder>; 4]) -> u8 {
     })
 }
 
-/// The escrow of rested orders, each whole: (base of the asks, quote of the bids). Refused below minQuote or off
-/// the maker grid's floor.
-fn escrows(
-    orders: &[Option<LadderOrder>; 4],
-    min_quote: U256,
-) -> Result<(U256, U256), EngineError> {
-    let (mut base, mut quote) = (U256::ZERO, U256::ZERO);
+/// Every order a call rests worth minQuote at its tick (OLO_INDEXING 1.2), as `toUnits` stores it.
+fn meet_min_quote(orders: &[Option<LadderOrder>; 4], min_quote: U256) -> Result<(), EngineError> {
     for o in orders.iter().flatten() {
         let stored = Stored::of(o.amount)?.amount()?;
         if !meets_min_quote(stored, o.tick, min_quote)? {
             return Err(EngineError::BelowMinQuote);
         }
-        let overflow = || {
-            EngineError::Arithmetic(crate::protocol::error::ArithmeticError {
-                op: "ladder escrow",
-            })
-        };
-        if o.is_bid {
-            quote = quote
-                .checked_add(quote_up(stored, o.tick)?)
-                .ok_or_else(overflow)?;
-        } else {
-            base = base.checked_add(stored).ok_or_else(overflow)?;
-        }
     }
-    Ok((base, quote))
+    Ok(())
 }
 
-/// A cancel of the slot in each older version where it holds live sub-orders (OLO_INDEXING 6: there it can only be
-/// cancelled or claimed, with that version's tag).
+/// A cancel of the slot in each older version where it holds sub-orders with open units (OLO_INDEXING 6: there it can
+/// only be cancelled or claimed, with that version's tag). One filled whole rests nowhere and holds nothing of the
+/// current version (TRANSACTIONS 3, "Ladders": each version's slot is its own), its fills left to that version's claim.
 fn older_cancels(
     view: &Overlay<'_>,
     req: &LadderRequest,
@@ -234,8 +224,8 @@ fn older_cancels(
     let mut calls = Vec::new();
     for v in crate::engine::overlay::versions(view.state(), req.market) {
         let key = (req.market, v);
-        let live = live_mask(&current(view, key, req.maker, req.slot));
-        if v == current_version || live == 0 {
+        let open = open_mask(&current(view, key, req.maker, req.slot));
+        if v == current_version || open == 0 {
             continue;
         }
         calls.push(SlotCall {
@@ -244,7 +234,7 @@ fn older_cancels(
                 BatchKind::Cancel,
                 req.slot,
                 req.flags,
-                live,
+                open,
                 &[None; 4],
                 tag_of(view, key)?,
             ),
@@ -272,7 +262,6 @@ pub fn plan(view: &Overlay<'_>, req: &LadderRequest) -> Result<SlotPlan, EngineE
         amounts: amounts_of(orders),
     };
     let named = mask_of(next);
-    let (escrow_base, escrow_quote) = escrows(next, market.min_quote)?;
     if named == 0 {
         let open = open_mask(&now);
         if open != 0 {
@@ -284,8 +273,13 @@ pub fn plan(view: &Overlay<'_>, req: &LadderRequest) -> Result<SlotPlan, EngineE
             escrow_quote: U256::ZERO,
         });
     }
+    // A sub-order filled whole is live until a claim empties it, so a slot holding one is no post's (`SlotBusy`).
     if live_mask(&now) == 0 {
-        calls.push(call(BatchKind::Post, 0, next));
+        // Only the orders a call rests are escrowed and held to minQuote: a kept sub-order is neither.
+        meet_min_quote(next, market.min_quote)?;
+        let post = call(BatchKind::Post, 0, next);
+        let (escrow_base, escrow_quote) = batch_escrows(&post.params, &post.amounts)?;
+        calls.push(post);
         return Ok(SlotPlan {
             calls,
             escrow_base,
@@ -293,24 +287,8 @@ pub fn plan(view: &Overlay<'_>, req: &LadderRequest) -> Result<SlotPlan, EngineE
         });
     }
     let diff = Diff::of(&now, next)?;
-    let levels = u32::from(named).count_ones();
-    // At most four levels: the product is at most 8.
-    let most_new = diff.changed.count_ones().saturating_mul(2) > levels;
-    if diff.flipped || most_new || (diff.changed != 0 && diff.drops != 0) {
-        calls.push(call(BatchKind::Replace, 0, next));
-        return Ok(SlotPlan {
-            calls,
-            escrow_base,
-            escrow_quote,
-        });
-    }
     if diff.drops != 0 {
         calls.push(call(BatchKind::Cancel, diff.drops, &[None; 4]));
-        return Ok(SlotPlan {
-            calls,
-            escrow_base: U256::ZERO,
-            escrow_quote: U256::ZERO,
-        });
     }
     if diff.changed == 0 {
         return Ok(SlotPlan {
@@ -325,8 +303,10 @@ pub fn plan(view: &Overlay<'_>, req: &LadderRequest) -> Result<SlotPlan, EngineE
             *slot = next.get(i).copied().flatten();
         }
     }
-    let (escrow_base, escrow_quote) = escrows(&changed, market.min_quote)?;
-    calls.push(call(BatchKind::Modify, diff.changed, &changed));
+    meet_min_quote(&changed, market.min_quote)?;
+    let modify = call(BatchKind::Modify, diff.changed, &changed);
+    let (escrow_base, escrow_quote) = batch_escrows(&modify.params, &modify.amounts)?;
+    calls.push(modify);
     Ok(SlotPlan {
         calls,
         escrow_base,
@@ -354,11 +334,11 @@ fn open_mask(subs: &[Option<crate::engine::overlay::SimOrder>; 4]) -> u8 {
     })
 }
 
-/// The per-index comparison of a slot with its next content.
+/// The per-index comparison of a slot with its next content: the indices whose order differs from the sub-order resting
+/// there, or names one where none rests, and those where a resting sub-order is to hold none.
 struct Diff {
     changed: u8,
     drops: u8,
-    flipped: bool,
 }
 
 impl Diff {
@@ -369,7 +349,6 @@ impl Diff {
         let mut diff = Diff {
             changed: 0,
             drops: 0,
-            flipped: false,
         };
         for (i, (sub, want)) in now.iter().zip(next).enumerate() {
             let bit = 1u8.checked_shl(u32::try_from(i).unwrap_or(0)).unwrap_or(0);
@@ -385,9 +364,6 @@ impl Diff {
                     let same = s.tick == n.tick
                         && s.is_bid == n.is_bid
                         && open == Stored::of(n.amount)?.amount()?;
-                    if s.is_bid != n.is_bid {
-                        diff.flipped = true;
-                    }
                     if !same {
                         diff.changed |= bit;
                     }

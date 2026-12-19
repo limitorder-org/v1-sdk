@@ -72,6 +72,7 @@ async fn a_thick_clients_configuration_is_the_followed_deployments() {
             router,
             broker_factory: deployment.broker_factory,
             weth: Some(TokenId(1)),
+            fee_on_transfer: BTreeSet::new(),
         }
     );
     let Some(other) = start(1) else { return };

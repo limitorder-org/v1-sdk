@@ -4,7 +4,11 @@
 //! ticks, mode bits, FOK and maxLeft, settle flags of the funding), the recipient and the unwrap bit; then check 6, the
 //! bounds recomputed from the calldata by `enforce` (what the chain holds of the call, against every bound the user
 //! confirmed as the request reads it), and what the main pulls from the wallet, for the approvals (check 8). A ladder's
-//! modify is signed only for an intent that names its mask, the mask the calldata's, every index in it the intent's.
+//! modify is signed only for an intent that names its mask, the mask the calldata's, every index in it the intent's; a
+//! partial cancel only of the resting sub-orders the intent drops; no replace. A batch claim only of the intent's slot,
+//! an intent that names a sub-order's index for one refused (TRANSACTIONS 3, "A batch claim names its slot"). A router
+//! swap with a hard minOut on an output token the SDK's own list flags as taking a fee on transfer is not signed
+//! (TRANSACTIONS 2, "Output tokens that take a fee on transfer"; 5, check 6).
 //! A deposit and a withdrawal are checked by `account`.
 
 use alloy_primitives::{Address, U256};
@@ -13,10 +17,10 @@ use super::{Facts, Refusal, UnsignedTx};
 use crate::protocol::batch_word::BatchKind;
 use crate::protocol::calls::{BookCall, BrokerCall, Call, RouterCall, Swap};
 use crate::protocol::config_word::ConfigWord;
-use crate::protocol::enforce::{self, Fixed, Mismatch, Spend, Underived};
+use crate::protocol::enforce::{self, Mismatch, Spend, Underived};
 use crate::protocol::ids::{Slot, Tick, VersionNo};
 use crate::protocol::intent::{
-    Action, Amount, ConfirmedBounds, Exact, Funding, Illegal, Intent, LadderOrder, OrderRef,
+    Action, Amount, ConfirmedBounds, Exact, Fixed, Funding, Illegal, Intent, LadderOrder, OrderRef,
     Release, Row, Side,
 };
 use crate::protocol::market_op::MarketOp;
@@ -153,7 +157,8 @@ pub(crate) fn main(
         Underived::Side => Refusal::Unverifiable("the order's side"),
     })?;
     enforce::compare(&enforce::reads(intent)?, bounds, &held).map_err(|m| match m {
-        Mismatch::Missing(bound) => unconfirmed(bound),
+        // The first the request lacks, in TRANSACTIONS 1's order.
+        Mismatch::Missing(missing) => unconfirmed(missing.first().copied().unwrap_or("bounds")),
         Mismatch::Unenforceable(which) | Mismatch::Exceeded(which) => Refusal::Bound { which },
     })?;
     Ok(Checked {
@@ -236,6 +241,18 @@ fn swap(
         return Err(Refusal::Bound { which: "amounts" });
     }
     dest(intent, facts, s)?;
+    // TRANSACTIONS 2: a hard minOut on an output token the SDK's own list flags is enforced only nominally.
+    let output = if buy {
+        facts.market.base
+    } else {
+        facts.market.quote
+    };
+    if bounds
+        .min_out
+        .is_some_and(|m| enforce::fee_on_transfer_refuses(output, m, &facts.fee_on_transfer))
+    {
+        return Err(Refusal::Bound { which: "minOut" });
+    }
     let native_in = intent.native_in;
     let input = if buy {
         facts.market.quote
@@ -409,6 +426,8 @@ fn amend(
                 1u8.checked_shl(u32::from(index)).unwrap_or(0),
             )
         }
+        // A slot is a claim's (TRANSACTIONS 3, "A batch claim names its slot").
+        OrderRef::Slot { .. } => Err(Refusal::Illegal(Illegal { parameter: "kind" })),
     }
 }
 
@@ -463,6 +482,13 @@ fn settle(
             tag_of(p.tag, version, facts)?;
             expect(p.pos == pos && p.flags == flags, "order")
         }
+        // A batch claim pays the slot's every filled sub-order: it names the slot (TRANSACTIONS 3).
+        (OrderRef::Batch { .. }, _) if claim => {
+            Err(Refusal::Illegal(Illegal { parameter: "index" }))
+        }
+        (OrderRef::Slot { .. }, _) if !claim => {
+            Err(Refusal::Illegal(Illegal { parameter: "kind" }))
+        }
         (
             OrderRef::Batch {
                 version,
@@ -471,29 +497,47 @@ fn settle(
             },
             MarketOp::Batch { k, p, amounts },
         ) => {
-            k_of(*k, facts)?;
-            tag_of(p.tag, version, facts)?;
-            let (kind, mask) = if claim {
-                (BatchKind::Claim, 0)
-            } else {
-                (
-                    BatchKind::Cancel,
-                    1u8.checked_shl(u32::from(index)).unwrap_or(0),
-                )
-            };
-            expect(
-                p.kind == kind && p.slot == slot && p.flags == flags,
-                "batch",
-            )?;
-            named_exactly(p, amounts, &[], mask)
+            let mask = 1u8.checked_shl(u32::from(index)).unwrap_or(0);
+            batch_settle(
+                facts,
+                (version, slot),
+                (BatchKind::Cancel, mask, flags),
+                (p, amounts, *k),
+            )
         }
+        (OrderRef::Slot { version, slot }, MarketOp::Batch { k, p, amounts }) => batch_settle(
+            facts,
+            (version, slot),
+            (BatchKind::Claim, 0, flags),
+            (p, amounts, *k),
+        ),
         _ => Err(Refusal::Entry("not the cancel or claim of the order")),
     }
 }
 
-/// A ladder (TRANSACTIONS 5, check 5): the intent's slot; a post or a replace naming exactly the intent's orders; a
+/// A batch cancel of a sub-order or a claim of a slot: the market word, the version's tag, the kind, the slot, the
+/// flags of the release, the mask, and no order named.
+fn batch_settle(
+    facts: &Facts,
+    (version, slot): (VersionNo, Slot),
+    (kind, mask, flags): (BatchKind, u8, u8),
+    (p, amounts, k): (&BatchParams, &[U256; 4], U256),
+) -> Result<(), Refusal> {
+    k_of(k, facts)?;
+    tag_of(p.tag, version, facts)?;
+    expect(
+        p.kind == kind && p.slot == slot && p.flags == flags,
+        "batch",
+    )?;
+    named_exactly(p, amounts, &[], mask)
+}
+
+/// A ladder (TRANSACTIONS 5, check 5; 3, "Ladders"): the intent's slot; a post naming exactly the intent's orders; a
 /// modify only for an intent naming its mask, the calldata's mask that one, each index in it the intent's order; a
-/// cancel only of a slot the intent empties, of exactly its live sub-orders as the SDK read them (`batchOf`).
+/// cancel of exactly the slot's resting sub-orders as the SDK read them (`batchOf`) less those the intent keeps, each
+/// kept one resting: a kept sub-order's tick and amount the SDK does not see, and the cancel leaves them as they are;
+/// no replace, which would cost every live sub-order its place in its queue. The intent's mask, when it names one, is
+/// the indices the call acts on.
 fn ladder(
     intent: &Intent,
     facts: &Facts,
@@ -512,13 +556,14 @@ fn ladder(
         .zip(orders)
         .filter_map(|(i, o)| o.map(|o| (i, o)))
         .collect();
-    match p.kind {
-        BatchKind::Post | BatchKind::Replace => {
-            expect(p.kind == BatchKind::Replace || p.tag.is_none(), "tag")?;
-            if p.kind == BatchKind::Replace {
-                expect(p.tag == facts.market.current, "tag")?;
-            }
-            named_exactly(p, amounts, &named, 0)
+    let named_mask = named.iter().fold(0u8, |m, (i, _)| {
+        m | 1u8.checked_shl(u32::from(*i)).unwrap_or(0)
+    });
+    let acted = match p.kind {
+        BatchKind::Post => {
+            expect(p.tag.is_none(), "tag")?;
+            named_exactly(p, amounts, &named, 0)?;
+            named_mask
         }
         BatchKind::Modify => {
             let mask =
@@ -532,15 +577,25 @@ fn ladder(
                 u32::try_from(masked.len()).unwrap_or(0) == mask.count_ones(),
                 "a modify cannot empty an order",
             )?;
-            named_exactly(p, amounts, &masked, mask)
+            named_exactly(p, amounts, &masked, mask)?;
+            mask
         }
-        BatchKind::Cancel if named.is_empty() => {
+        BatchKind::Cancel => {
             expect(p.tag == facts.market.current, "tag")?;
-            let live = facts
+            let resting = facts
                 .live_mask
-                .ok_or(Refusal::Unverifiable("the slot's live sub-orders"))?;
-            named_exactly(p, amounts, &[], live)
+                .ok_or(Refusal::Unverifiable("the slot's resting sub-orders"))?;
+            expect(
+                named_mask & !resting == 0,
+                "a kept sub-order that does not rest",
+            )?;
+            let cancel = resting & !named_mask;
+            expect(cancel != 0, "mask")?;
+            named_exactly(p, amounts, &[], cancel)?;
+            cancel
         }
-        BatchKind::Cancel | BatchKind::Claim => Err(Refusal::Entry("not a ladder operation")),
-    }
+        BatchKind::Replace => return Err(Refusal::Entry("a replace")),
+        BatchKind::Claim => return Err(Refusal::Entry("not a ladder operation")),
+    };
+    expect(intent_mask.is_none_or(|m| m == acted), "mask")
 }

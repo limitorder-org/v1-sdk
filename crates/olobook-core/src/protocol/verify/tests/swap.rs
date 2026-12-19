@@ -133,13 +133,13 @@ fn a_swaps_take_bounds() {
         max_left: u(9_001),
         ..recipe_swap().take
     };
-    assert_eq!(run(with_take(wide)), bound("rounding"));
+    assert_eq!(run(with_take(wide)), bound("maxExtraOut"));
     assert_eq!(
         run(with_take(TakeParams {
             max_left: u(9_001),
             ..recipe_swap().take
         })),
-        bound("rounding")
+        bound("maxExtraOut")
     );
     let zero = TakeParams {
         amount: U256::ZERO,
@@ -576,11 +576,11 @@ fn a_quote_buys_rounding_on_the_router() {
     assert!(check(&buy, &bounds, &quote_swap(q, 1_000, q)).is_ok());
     assert_eq!(
         check(&buy, &bounds, &quote_swap(q, 1_001, q)),
-        bound("rounding")
+        bound("maxUnspent")
     );
     assert_eq!(
         check(&buy, &bounds, &quote_swap(q + 1, 0, q)),
-        bound("rounding")
+        bound("maxUnspent")
     );
     // amountIn of Q + 1 is within maxIn (Q + 10), but past the user's quote.
     assert_eq!(
@@ -641,4 +641,28 @@ fn an_approve_reset_and_an_unlimited_approve() {
         check(&unlimited, &take_bounds(), &with(u(2_700_001))),
         Err(Refusal::Approval("amount"))
     );
+}
+
+/// Spec: TRANSACTIONS 5 ("the SDK's own configuration also lists the output tokens its caller knows to take a fee on
+/// transfer", empty unless the caller gives one; check 6: on a router call, a minOut above 0 on such an output token
+/// is refused); TRANSACTIONS 2 ("Output tokens that take a fee on transfer": only its nominal amount is enforced)
+#[test]
+fn a_hard_min_out_on_a_fee_on_transfer_output_is_not_signed() {
+    let txs = swap_txs(recipe_swap());
+    let flagged = |token: u32| Facts {
+        fee_on_transfer: BTreeSet::from([TokenId(token)]),
+        ..facts()
+    };
+    assert!(verify_response(&market(), &take_bounds(), &facts(), &txs).is_ok());
+    // The buy's output is the base, token 1; the quote, token 2, is its input.
+    assert_eq!(
+        verify_response(&market(), &take_bounds(), &flagged(1), &txs),
+        bound("minOut")
+    );
+    assert!(verify_response(&market(), &take_bounds(), &flagged(2), &txs).is_ok());
+    let none_held = ConfirmedBounds {
+        min_out: Some(U256::ZERO),
+        ..take_bounds()
+    };
+    assert!(verify_response(&market(), &none_held, &flagged(1), &txs).is_ok());
 }

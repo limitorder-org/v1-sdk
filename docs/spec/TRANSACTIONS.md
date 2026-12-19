@@ -29,7 +29,9 @@ A build request carries the user's intent: the market, side, order type, amounts
 
 **The bounds each request reads.** "Required": a build without it answers a preview, with no transactions. "Optional":
 held when given. "—": the request does not read it, and a build that is given it is refused with `unenforceable`,
-naming it, never built as if it were not given.
+naming it, never built as if it were not given. That refusal comes first, before a required bound missing and before
+anything of the request is read at the view (its order, what it would fill), and a rounding bound past what the call
+does is refused by its own name (`maxExtraOut`, `maxUnspent` or `maxUnsold`).
 
 | Request (BACKEND_API 3.1, 3.6) | `limitTick` | `maxIn` | `minOut` | `deadline` | Rounding |
 | --- | --- | --- | --- | --- | --- |
@@ -166,6 +168,8 @@ backend's token list flags tokens known to take a fee. A hard `minOut` on a flag
 - **Deadline.** The book's own entries have none. A book transaction that waits in the mempool runs whenever it is
   included, inside its bounds. A request with `deadline` is therefore built only as a router swap: a `MARKET` or a
   `LIMIT` with `IOC` or `FOK` and `funding = wallet`. Any other intent with a `deadline` is refused (`unenforceable`).
+  A deadline at or before the time of the view's block is refused too (`-1100`, `deadline`): the router would revert
+  the swap (`Expired`) wherever it is included.
 - **LIMIT_MAKER.**
   - Enforced: a `place` never takes; the order only rests.
   - Not enforced: that it rests uncrossed. The API refuses a LIMIT_MAKER that would cross at `asOfBlock`. If the book
@@ -173,10 +177,41 @@ backend's token list flags tokens known to take a fee. A hard `minOut` on a flag
     its own price while lower asks rest, and IS STATE.md 5's crossing classes mark it.
 - **Position.** A `place` lands at the build's `pos` or one of the next `probes` positions (at most 15), and reverts
   (`SlotBusy`) when all are busy by then.
+- **Ladders.** A ladder's call is picked from the slot's state at the view, its request's four orders against the
+  slot's sub-orders index by index; an index is changed when the order it names differs from the sub-order resting
+  there (with open units) in tick, amount or side, or names one where none rests, and dropped when it names none where
+  one rests. A sub-order filled whole rests nowhere, yet it holds its index until a claim pays its fills: the book
+  counts it live, so a `post` beside it reverts (`SlotBusy`, core `OloBookBatches`). An order named at its index
+  changes it, and the modify settles it, its fills paid; one not named is left as it is, its fills waiting for a
+  claim, which no ladder makes:
+  - the slot empty in the market's current version, no sub-order there resting or filled whole: a `post` of the
+    orders; a slot whose sub-orders there are all filled whole is not empty, and an order named is a `modify`;
+  - the request names no order: a `cancel` of every resting sub-order;
+  - indices dropped and none changed: a `cancel` of exactly the dropped ones, the others left as they are;
+  - indices changed and none dropped: a `modify` of exactly the changed ones. A modify rests each order it names on
+    that order's side, a live sub-order turned to the other side settled on its old one first (core
+    `OloBookBatches`), so a change of side is a modify too;
+  - indices changed and others dropped: refused as two transactions (`-1100`, `type`): the drops are cancelled first,
+    then the rest changed by a second request;
+  - nothing changed or dropped: refused (`-2011`, nothing to do).
+
+  The request's `mask`, when given, is the indices its call acts on: a post's orders, a cancel's sub-orders, a
+  modify's changed indices. A modify requires it: without one the answer is a preview, with no transactions; a mask
+  that is not the call's indices is refused (`-1100`, `mask`), never corrected. v1 builds no `replace`: it settles
+  every live sub-order and rests them all again, each losing its place in its tick's queue, which no request
+  confirms. A slot that rests in an older version, a sub-order there with open units, needs two transactions, a
+  cancel there and the ladder in the current one, and is refused (`-1100`, `type`) whatever the request: the older
+  version's sub-orders are cancelled first, each by its own cancel, then the ladder is built again. Sub-orders filled
+  whole in an older version do not rest there and hold nothing of the current one: the book keys each version's slot
+  by its own market word (core `OloSlots.batchSlot`), and their fills are paid by that version's batch claim.
 - **Nothing to claim.** The book reverts a claim that pays nothing (`NothingToClaim`): a pool order's claim when it has
   no unclaimed fill, a batch claim when no sub-order of its slot has one, since the book claims a slot's every filled
   sub-order at once (core `OloBookBatches`). A claim with nothing to claim at the view is refused (`-2011`, BACKEND_API
   1.5).
+- **A batch claim names its slot.** Since the book claims a slot's every filled sub-order, a batch claim's request
+  names the slot and its version, never one sub-order (BACKEND_API 3.6, `kind` `"slot"`). One that names a sub-order by its
+  index is refused (`-1100`, `index`), save from an SDK before 0.6.0, whose checks know no other form: for it, a claim
+  by index is built as its slot's (BACKEND_API 1.1).
 - **Simulation.** An `eth_call` at `asOfBlock`, with the user as `from`. A success says that this calldata would have
   run at that block, nothing more.
 
@@ -200,7 +235,10 @@ backend's token list flags tokens known to take a fee. A hard `minOut` on a flag
   These are tokens that refuse to change a non-zero allowance, as USDT on Ethereum does. A thick SDK, which builds its
   approvals itself, holds the same list in its own configuration (per chain), or detects such a token: when the
   allowance is above 0 and below the need, it simulates the `approve` from the user, and a revert or a returned
-  `false` gets the reset.
+  `false` gets the reset. The SDK sends a token's group by the allowance its spender holds at the node's latest block,
+  which the build's view may trail (BACKEND_API 1.4): at or above the approve's amount neither; at 0 the approve alone, the
+  reset left out; between, the reset alone, the last approval sent, the approve left to the build made once the reset
+  lands, since an approve estimated before the reset is in a block would revert.
 - **No permits in v1.** The backend builds no `swapWithPermit` or `swapRouteWithPermit`: an allowance below the need
   gets an `approve` as above, never an EIP-2612 permit, and an SDK refuses both entries (5).
 - **No simulation yet.** While an approval is outstanding, the main transaction is not simulated (`simulation: null`,
@@ -221,7 +259,11 @@ SDK only the forms its version checks (BACKEND_API 1.1).
 - `tokenAddr(id)`: an approval's target;
 - a clone's code and its `owner()`;
 - for an amend, the order's side: `orderOf(C, pos)`'s, or the side bit of `batchOf(C, maker, slot)` for a sub-order;
-- for a ladder that empties a slot, the slot's live sub-orders (`batchOf(C, maker, slot)`).
+- for a ladder that cancels, the slot's resting sub-orders, those with open units (`batchOf(C, maker, slot)`).
+
+The SDK's own configuration also lists the output tokens its caller knows to take a fee on transfer (2, "Output tokens
+that take a fee on transfer"), empty unless the caller gives one: check 6 refuses a hard `minOut` on one, as the
+builder does, so the protection is as good as the list the caller keeps.
 
 A thin SDK therefore needs an RPC provider; without one it does not sign. An older confirmed version's tag, which no
 view returns, is proved by the book's storage: the SDK reads, at `K | tag`, the position or the slot the main
@@ -281,12 +323,17 @@ twice what the user allowed. The checks:
    - settle flags matching `funding`;
    - a `Settlement`: a cancel's or a claim's (a batch's included) where the user asked the release to go, and
      `Internal` for every other operation (2, "Through a Broker clone");
+   - a batch claim's: the intent's slot and version, a claim of the slot's every filled sub-order (3, "A batch claim
+     names its slot"); an intent that names a sub-order's index for a claim is refused;
    - a deposit's or a withdrawal's `token` the intent's, and its `amount` exactly the intent's;
-   - a ladder's: its intent is the slot's whole new content, up to four sub-orders by index, each a side, a tick and
-     an amount, or none. A `post` or a `replace` names exactly those orders. A `modify` is signed only when the intent
-     names its `mask`, the calldata's mask equals it, and every index in it matches the intent: an index outside the
-     mask stays as it is on chain, which the SDK does not see. A `cancel` is signed only when the intent empties the
-     slot and its mask is the slot's live sub-orders.
+   - a ladder's (3, "Ladders"): its intent is the slot's whole new content, up to four sub-orders by index, each a
+     side, a tick and an amount, or none, and its `mask` when it names one. A `post` names exactly those orders, its
+     orders the intent's mask when it names one. A `modify` is signed only when the intent names its `mask`, the
+     calldata's mask equals it, and every index in it matches the intent: an index outside the mask stays as it is on
+     chain, which the SDK does not see. A `cancel` is signed only when its mask is the slot's resting sub-orders less
+     the indices the intent keeps, every index it keeps resting, and the intent's mask when it names one: an intent that
+     names no order cancels them all. A kept sub-order's tick and amount the SDK does not see; the cancel leaves them
+     as they are on chain, as a modify leaves an index outside its mask. A `replace` is not signed.
 
    The same check would run on every operation nested in a call, a `multicall`'s ops or a clone's `runBulk`
    operations; v1 signs neither (4, and 2's "Not built in v1"), so no call it signs nests one.
@@ -300,7 +347,9 @@ twice what the user allowed. The checks:
      ticks' bound; and on a router call `amountOut ≥` the target of an exact-out request;
    - the encoded amount `A > 0`, and `A` and FOK's `maxLeft` within the confirmed rounding: `maxExtraOut`,
      `maxUnspent` or `maxUnsold`, as the request's row says;
-   - the deadline in the future and at most the user's.
+   - the deadline in the future and at most the user's;
+   - on a router call, a `minOut` above 0 on an output token the SDK's own list flags as taking a fee on transfer is
+     refused, since only its nominal amount is enforced (2).
 
    A bound the request requires (1) that the user did not confirm, a bound the user confirmed that the request does
    not read (1, "—"), or a check the SDK cannot make from the calldata, means it does not sign.

@@ -19,7 +19,7 @@ use std::time::Duration;
 use url::Url;
 
 use super::types::{
-    BackendInfo, BackendQuote, BackendView, Enforced, Estimated, Simulation, or_null,
+    BackendInfo, BackendQuote, BackendView, Enforced, Estimated, Simulation, later_field, or_null,
 };
 use crate::error::BackendError;
 use crate::wire::{self, WireError};
@@ -49,6 +49,9 @@ pub struct BuildResponse {
     pub simulation: Option<Simulation>,
     /// Why there is no simulation: `needs_approval` while an approval is outstanding; none otherwise.
     pub simulation_skipped: Option<String>,
+    /// A preview's bounds that the request requires and the user did not confirm, in TRANSACTIONS 1's order, or a
+    /// ladder's `mask`; empty for a build, and from a backend that predates the field.
+    pub missing: Vec<String>,
 }
 
 /// How long the SDK waits on a backend. BACKEND_API sets no limit of its own on an answer (7 lists none); these are the
@@ -132,6 +135,18 @@ impl BuildResponse {
             estimated: or_null(wire::field(v, "estimated")?, Estimated::read)?,
             simulation: or_null(wire::field(v, "simulation")?, Simulation::read)?,
             simulation_skipped: wire::text_or_null(v, "simulationSkipped")?,
+            missing: later_field(v, "missing", |v, name| {
+                wire::list(v, name)?
+                    .iter()
+                    .map(|bound| {
+                        bound.as_str().map(str::to_owned).ok_or(WireError {
+                            field: name.into(),
+                            problem: "not a list of bound names",
+                        })
+                    })
+                    .collect()
+            })?
+            .unwrap_or_default(),
         })
     }
 }
@@ -213,6 +228,11 @@ fn order_ref(m: &mut serde_json::Map<String, Value>, order: OrderRef) {
             m.insert("version".into(), json!(version.0));
             m.insert("slot".into(), json!(slot.0));
             m.insert("index".into(), json!(index));
+        }
+        OrderRef::Slot { version, slot } => {
+            m.insert("kind".into(), json!("slot"));
+            m.insert("version".into(), json!(version.0));
+            m.insert("slot".into(), json!(slot.0));
         }
     }
 }

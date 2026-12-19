@@ -4,7 +4,9 @@
 //! from the call. An amend, a cancel or a claim acts on an order the chain holds as the maker's: a pool word's owner
 //! field is its maker, the wallet or the clone (OLO_INDEXING 2, 3: NotOrderOwner otherwise), a sub-order the maker's
 //! slot's; a claim needs something to claim at the view (TRANSACTIONS 3, "Nothing to claim": the book reverts it,
-//! NothingToClaim, and claims a batch slot's every filled sub-order at once).
+//! NothingToClaim, and claims a batch slot's every filled sub-order at once), so a batch claim names its slot
+//! (`OrderRef::Slot`; TRANSACTIONS 3, "A batch claim names its slot"), one by a sub-order's index refused (`index`), and
+//! a slot is no order to amend or cancel (`kind`).
 
 use alloy_primitives::{Address, U256};
 
@@ -13,11 +15,11 @@ use super::{
 };
 use crate::engine::error::EngineError;
 use crate::engine::ladder::{LadderRequest, plan as ladder_plan};
-use crate::engine::limit::{LimitPlan, LimitRequest, limit};
+use crate::engine::limit::{LimitPlan, LimitRequest, limit_crossing};
 use crate::engine::overlay::Overlay;
 use crate::protocol::batch_word::BatchKind;
 use crate::protocol::calls::{BookCall, BrokerCall, Call};
-use crate::protocol::ids::{MarketId, Tick, VersionNo};
+use crate::protocol::ids::{MarketId, Slot, Tick, VersionNo};
 use crate::protocol::intent::{Amount, ConfirmedBounds, Illegal, Intent, OrderRef, Release, Side};
 use crate::protocol::market_op::MarketOp;
 use crate::protocol::params::{BatchParams, ModifyParams, SettleParams, Tag};
@@ -58,7 +60,7 @@ pub(super) fn limit_order(
             return Err(preview("version"));
         }
     }
-    let (op, estimated) = limit_op(view, intent.market, limit(view, &req)?);
+    let (op, estimated) = limit_op(view, intent.market, limit_crossing(view, &req, crossing)?);
     let (main, to) = maker_call(intent, ctx, op)?;
     Ok(Planned::of(main, to, estimated))
 }
@@ -206,6 +208,8 @@ fn amend_op(
             };
             Ok((version, o.is_bid, MarketOp::Batch { k, p, amounts }))
         }
+        // A slot is a claim's (TRANSACTIONS 3, "A batch claim names its slot").
+        OrderRef::Slot { .. } => Err(BuildError::Illegal(Illegal { parameter: "kind" })),
     }
 }
 
@@ -253,37 +257,64 @@ pub(super) fn settle(
             slot,
             index,
         } => {
+            // A batch claim pays the slot's every filled sub-order: it names the slot (TRANSACTIONS 3).
+            if claim {
+                return Err(BuildError::Illegal(Illegal { parameter: "index" }));
+            }
             let key = (intent.market, version, maker_of(intent), slot);
             view.sub(key, index).ok_or(BuildError::NothingToDo)?;
-            if claim && !slot_has_fill(view, key) {
+            let mask = 1u8.checked_shl(u32::from(index)).unwrap_or(0);
+            batch_settle(
+                view,
+                intent,
+                market.key,
+                (BatchKind::Cancel, slot, mask, flags),
+                version,
+            )?
+        }
+        OrderRef::Slot { version, slot } => {
+            if !claim {
+                return Err(BuildError::Illegal(Illegal { parameter: "kind" }));
+            }
+            let key = (intent.market, version, maker_of(intent), slot);
+            if !slot_has_fill(view, key) {
                 return Err(BuildError::NothingToDo);
             }
-            let (kind, mask) = if claim {
-                (BatchKind::Claim, 0)
-            } else {
-                (
-                    BatchKind::Cancel,
-                    1u8.checked_shl(u32::from(index)).unwrap_or(0),
-                )
-            };
-            let p = BatchParams {
-                kind,
-                slot,
-                flags,
-                mask,
-                ticks: [Tick(0); 4],
-                sides: [false; 4],
-                tag: version_tag(view, intent.market, version)?,
-            };
-            MarketOp::Batch {
-                k: market.key,
-                p,
-                amounts: [U256::ZERO; 4],
-            }
+            batch_settle(
+                view,
+                intent,
+                market.key,
+                (BatchKind::Claim, slot, 0, flags),
+                version,
+            )?
         }
     };
     let (main, to) = maker_call(intent, ctx, op)?;
     Ok(Planned::of(main, to, Estimated::default()))
+}
+
+/// A batch cancel or claim of `slot` in `version`: its kind, slot, mask and flags, no order named.
+fn batch_settle(
+    view: &Overlay<'_>,
+    intent: &Intent,
+    k: U256,
+    (kind, slot, mask, flags): (BatchKind, Slot, u8, u8),
+    version: VersionNo,
+) -> Result<MarketOp, BuildError> {
+    let p = BatchParams {
+        kind,
+        slot,
+        flags,
+        mask,
+        ticks: [Tick(0); 4],
+        sides: [false; 4],
+        tag: version_tag(view, intent.market, version)?,
+    };
+    Ok(MarketOp::Batch {
+        k,
+        p,
+        amounts: [U256::ZERO; 4],
+    })
 }
 
 /// Whether a sub-order of the slot holds an unclaimed fill (a build's view holds no simulated batch fill).
@@ -294,15 +325,32 @@ fn slot_has_fill(view: &Overlay<'_>, key: SlotKey) -> bool {
         .is_some_and(|s| s.orders.iter().flatten().any(|o| !o.unclaimed.is_zero()))
 }
 
-/// A ladder (TRANSACTIONS 2: `manageBatchSubs`, each token's new escrows whole, which no one maxIn holds): one call, or
-/// refused when it needs two (a slot of an older version) or none.
+/// A ladder (TRANSACTIONS 2: `manageBatchSubs`, each token's new escrows whole, which no one maxIn holds; 3,
+/// "Ladders"): one call, or refused when it needs two (changes with drops, a slot of an older version) or none. The
+/// request's mask, when given, is the indices the call acts on, a post's orders, a modify's or a cancel's mask, and is
+/// refused when it is not; a modify requires it, a preview without one.
 pub(super) fn ladder(
     view: &Overlay<'_>,
     intent: &Intent,
     ctx: &BuildContext,
     req: LadderRequest,
+    mask: Option<u8>,
 ) -> Result<Planned, BuildError> {
     let plan = ladder_plan(view, &req)?;
+    let market = view
+        .state()
+        .book()
+        .market(intent.market)
+        .ok_or(EngineError::UnknownMarket(intent.market))?;
+    // TRANSACTIONS 3, "Ladders": a slot that rests in an older version is refused whatever the request, its sub-orders
+    // there cancelled first, each by its own cancel; a ladder's calls are the current version's (TRANSACTIONS 5).
+    if plan
+        .calls
+        .iter()
+        .any(|c| c.version.1 != market.current_version)
+    {
+        return Err(BuildError::TwoTransactions);
+    }
     let [call] = plan.calls.as_slice() else {
         return Err(if plan.calls.is_empty() {
             BuildError::NothingToDo
@@ -310,11 +358,22 @@ pub(super) fn ladder(
             BuildError::TwoTransactions
         });
     };
-    let market = view
-        .state()
-        .book()
-        .market(intent.market)
-        .ok_or(EngineError::UnknownMarket(intent.market))?;
+    let acted = match call.params.kind {
+        BatchKind::Modify | BatchKind::Cancel => call.params.mask,
+        // A post's orders, those with an amount; the plan makes no replace and no claim.
+        BatchKind::Post | BatchKind::Replace | BatchKind::Claim => (0u8..4)
+            .zip(call.amounts)
+            .filter(|(_, a)| !a.is_zero())
+            .fold(0, |m, (i, _)| {
+                m | 1u8.checked_shl(u32::from(i)).unwrap_or(0)
+            }),
+    };
+    if mask.is_none() && call.params.kind == BatchKind::Modify {
+        return Err(preview("mask"));
+    }
+    if mask.is_some_and(|m| m != acted) {
+        return Err(BuildError::Illegal(Illegal { parameter: "mask" }));
+    }
     let op = MarketOp::Batch {
         k: market.key,
         p: call.params,

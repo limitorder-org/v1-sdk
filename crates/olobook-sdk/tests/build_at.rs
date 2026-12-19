@@ -1,7 +1,8 @@
 //! Builds from a view at or above a block (BACKEND_API 1.4: any request may carry `minBlock`, a build's in its query;
 //! 1.5: a view below it is `409 not_synced`, `-1007`, `details.syncedBlock`; 4.1: a client builds at or above the block
 //! its transaction landed in): a thin client passes it and reads the backend's refusal as `SdkError::NotSynced`; a
-//! thick client builds on its followed state only when the state is at or above it, refusing alike otherwise. The thin
+//! thick client builds on its followed state only when the state is at or above it, refusing alike otherwise. A thin
+//! build the backend answers as a preview (3.6, `missing`) is the SDK's preview, naming the bounds it lacks. The thin
 //! client reads a mock backend, the thick one follows the mock indexing service over devnet-full; neither needs a node,
 //! a cancel pulling nothing from the wallet.
 
@@ -15,17 +16,18 @@ mod mock_backend;
 )]
 mod support;
 
-use alloy_primitives::{Address, address};
+use alloy_primitives::{Address, U256, address};
 use mock_backend::{Backend, CHAIN};
 use olobook_conformance::meta;
-use olobook_core::protocol::ids::{MarketId, Pos, VersionNo};
-use olobook_core::protocol::intent::{ConfirmedBounds, OrderRef, Release};
+use olobook_core::protocol::ids::{MarketId, Pos, Tick, VersionNo};
+use olobook_core::protocol::intent::{ConfirmedBounds, Fixed, Funding, OrderRef, Release};
 use olobook_core::protocol::verify::TxKind;
 use olobook_sdk::backend::BackendSource;
 use olobook_sdk::error::{BackendError, SdkError};
 use olobook_sdk::facts::ChainConfig;
 use olobook_sdk::rpc::Rpc;
 use olobook_sdk::trade::{Client, Mode, Seed, ThickOptions};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use support::mock_indexer::{Fault, Mock, follow};
 
@@ -54,6 +56,7 @@ async fn a_thin_build_asked_at_a_block_passes_min_block_and_reads_not_synced() {
         router: Address::repeat_byte(0xa0),
         broker_factory: None,
         weth: None,
+        fee_on_transfer: BTreeSet::new(),
     };
     let client = Client::new(
         Mode::Thin {
@@ -107,6 +110,41 @@ async fn a_thin_build_asked_at_a_block_passes_min_block_and_reads_not_synced() {
     }
 }
 
+/// Spec: BACKEND_API 3.6 (a build without a bound its request requires is a preview: no transactions, `missing` every
+/// bound it lacks, in TRANSACTIONS 1's order); TRANSACTIONS 1 (a build without one is a preview only): a thin client
+/// reads the backend's preview as `SdkError::Preview`, the bounds the backend names, and has nothing to sign
+#[tokio::test]
+async fn a_thin_preview_names_the_bounds_it_lacks() {
+    let backend = Arc::new(Backend::default());
+    *backend.missing.lock().unwrap() = Some(vec!["maxIn", "minOut"]);
+    let url = mock_backend::serve(Arc::clone(&backend)).await;
+    let api = BackendSource::new(url, CHAIN.to_string()).unwrap();
+    let config = ChainConfig {
+        chain_id: CHAIN,
+        book: Address::repeat_byte(0xb0),
+        router: Address::repeat_byte(0xa0),
+        broker_factory: None,
+        weth: None,
+        fee_on_transfer: BTreeSet::new(),
+    };
+    let client = Client::new(Mode::Thin { backend: api }, no_node(), config);
+    let buy = client.taker().market(
+        FROM,
+        MarketId(1),
+        Fixed::BaseOut(U256::from(1_000u64)),
+        Funding::Wallet,
+    );
+    let bounds = ConfirmedBounds {
+        limit_tick: Some(Tick(26_250_010)),
+        ..ConfirmedBounds::default()
+    };
+    let got = client.prepare(&buy, &bounds).await;
+    assert!(
+        matches!(&got, Err(SdkError::Preview { missing }) if missing == &["maxIn", "minOut"]),
+        "{got:?}"
+    );
+}
+
 /// Spec: BACKEND_API 1.4 (a client that must not see its views go back passes `minBlock`; a view below it is not an
 /// answer), 4.1; TRANSACTIONS 1 (a cancel pulls nothing from the wallet: no approval): a thick client builds a cancel
 /// of a resting order at the followed state's block, and refuses one asked above it with the state's block
@@ -135,12 +173,12 @@ async fn a_thick_build_asked_above_the_followed_state_is_not_synced() {
         router: meta.config.router.unwrap(),
         broker_factory: meta.config.broker_factory,
         weth: None,
+        fee_on_transfer: BTreeSet::new(),
     };
     let mode = Mode::Thick {
         source: Arc::clone(&source),
         options: ThickOptions {
             seed: Seed::Fixed(1),
-            ..ThickOptions::default()
         },
     };
     let client = Client::new(mode, no_node(), config);

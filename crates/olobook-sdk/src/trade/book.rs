@@ -45,23 +45,17 @@ impl OrderBook {
         }
     }
 
-    /// The depth now.
+    /// The depth now, with the view of the state it was read from: both under one lock, so a reload that swaps
+    /// another state in never pairs one's depth with the other's generation (BACKEND_API 1.4).
     pub fn current(&self) -> Result<DepthUpdate, SdkError> {
-        let (view, depth) = self.source.read(|state| {
-            let c = state.book().cursor();
+        let (view, depth) = self.source.read_view(|state, view| {
             (
-                (c.block, c.hash, c.time),
+                view,
                 depth(&Overlay::new(state), &self.markets, false, self.limit),
             )
         })?;
-        let generation = self.source.view()?.generation;
         Ok(DepthUpdate {
-            view: View {
-                generation,
-                block: view.0,
-                hash: view.1,
-                time: view.2,
-            },
+            view,
             depth: depth.map_err(|e| SdkError::Engine(e.into()))?,
         })
     }
@@ -90,3 +84,6 @@ impl OrderBook {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -1,7 +1,7 @@
 //! Build request bodies (BACKEND_API 1.1, 3.1, 3.6).
 
 use alloy_primitives::{U256, address};
-use olobook_core::protocol::ids::{MarketId, Pos, Tick, VersionNo};
+use olobook_core::protocol::ids::{MarketId, Pos, Slot, Tick, VersionNo};
 use olobook_core::protocol::intent::{Funding, Release};
 use serde_json::json;
 
@@ -92,6 +92,25 @@ fn a_cancel_body_names_its_release() {
     cancel.release = Some(Release::Wallet);
     let (_, body) = build_request(&cancel, &ConfirmedBounds::default());
     assert_eq!(body["release"], json!("OwnerWallet"));
+}
+
+/// Spec: BACKEND_API 3.6 (a claim names a batch slot as `kind` `"slot"` with `version` and `slot`, no index);
+/// TRANSACTIONS 3 ("A batch claim names its slot")
+#[test]
+fn a_batch_claims_body_names_its_slot() {
+    let order = OrderRef::Slot {
+        version: VersionNo(2),
+        slot: Slot(7),
+    };
+    let mut claim = intent(Action::Claim { order }, Funding::Wallet);
+    claim.release = Some(Release::Wallet);
+    let (endpoint, body) = build_request(&claim, &ConfirmedBounds::default());
+    assert_eq!(endpoint, "order/claim/build");
+    assert_eq!(
+        (&body["kind"], &body["version"], &body["slot"]),
+        (&json!("slot"), &json!(2), &json!(7))
+    );
+    assert!(body.get("index").is_none(), "{body}");
 }
 
 /// Spec: BACKEND_API 3.6 (every body carries every bound of 3.5 the user confirmed, `limitTick`, `maxIn`, `minOut`,
@@ -287,17 +306,19 @@ fn a_deposits_and_a_withdrawals_bodies() {
 }
 
 /// Spec: BACKEND_API 3.6 (a build answers `view`, `transactions`, `enforced`, `estimated`, `simulation`,
-/// `simulationSkipped` and `intent`; a take without its confirmed bounds is a preview, every field but `view` and
-/// `intent` null; `simulationSkipped` is `needs_approval` while an approval is outstanding)
+/// `simulationSkipped`, `intent` and `missing`, `[]` for a build; a take without its confirmed bounds is a preview,
+/// `missing` every bound it lacks and every other field but `view` and `intent` null; `simulationSkipped` is
+/// `needs_approval` while an approval is outstanding), 1.1 (an answer of a backend that predates a field has none)
 #[test]
 fn a_preview_and_a_build_awaiting_its_approval_read() {
     let view =
         json!({ "generation": 1, "block": 587, "hash": format!("0x{:064x}", 0x24b), "time": 0 });
     let preview = json!({
         "view": view, "transactions": null, "enforced": null, "estimated": null, "simulation": null,
-        "simulationSkipped": null, "intent": {},
+        "simulationSkipped": null, "intent": {}, "missing": ["limitTick", "maxExtraOut", "version"],
     });
     let read = BuildResponse::read(&preview).unwrap();
+    assert_eq!(read.missing, ["limitTick", "maxExtraOut", "version"]);
     assert_eq!(
         (
             read.view.block,
@@ -318,7 +339,7 @@ fn a_preview_and_a_build_awaiting_its_approval_read() {
         "enforced": { "limitTick": 4_210, "maxIn": "128", "minOut": null, "deadline": null },
         "estimated": { "fills": [], "base": null, "quote": null, "fee": null, "averagePrice": null, "crosses": false,
                        "expectedVersion": 2, "expectedPosition": 17 },
-        "simulation": null, "simulationSkipped": "needs_approval", "intent": {},
+        "simulation": null, "simulationSkipped": "needs_approval", "intent": {}, "missing": [],
     });
     let read = BuildResponse::read(&awaiting).unwrap();
     let kinds: Vec<TxKind> = read.transactions.unwrap().iter().map(|t| t.kind).collect();
@@ -327,6 +348,16 @@ fn a_preview_and_a_build_awaiting_its_approval_read() {
     assert_eq!(read.estimated.unwrap().crosses, Some(false));
     assert_eq!(read.simulation, None);
     assert_eq!(read.simulation_skipped.as_deref(), Some("needs_approval"));
+    assert!(read.missing.is_empty());
+    let mut older = awaiting.clone();
+    older.as_object_mut().unwrap().remove("missing");
+    assert!(BuildResponse::read(&older).unwrap().missing.is_empty());
+    let mut not_names = preview.clone();
+    not_names["missing"] = json!([1]);
+    assert_eq!(
+        BuildResponse::read(&not_names).unwrap_err().field,
+        "missing"
+    );
     let mut without = preview.clone();
     without.as_object_mut().unwrap().remove("simulationSkipped");
     assert_eq!(

@@ -79,8 +79,13 @@ each value null where the pair sets none. `listing` is null when the view holds 
 
 A **symbol** is `BASE-QUOTE`, from the tokens' symbols in upper case. When two of the chain's tokens share a symbol,
 each of them is written `SYMBOL.0xabcd`, with the first two bytes of its address; a token whose symbol is unknown
-(IS SYNC.md 5.3) is written by its whole address. A pair's **default market** is its
-non-proprietary market with the lowest id. Every request that takes `symbol` also takes `marketId`, which wins.
+(IS SYNC.md 5.3) is written by its whole address. A symbol is a name for people, not an identity: two pairs can still
+be written alike, by tokens of one symbol whose addresses begin with the same two bytes. A **pair** is its base token's
+address and its quote token's, in that order, and its **default market** is its non-proprietary market with the lowest
+id. A request's `symbol` names the pair whose markets are written with it, and that pair's default market; when the
+markets written with it are of more than one pair, the request is refused (`400 -1100`, `details.param` `marketId`),
+never read as one of them, and the client names the market by its id. Every request that takes `symbol` also takes
+`marketId`, which wins: a request with both reads `marketId` alone.
 Proprietary markets appear only with `includeProprietary=true`: a request that does not say gets `false`, whatever
 the indexing service's own `include_proprietary` (IS CONFIG.md 4), and a read the backend passes on to the indexing
 service names `includeProprietary` explicitly, so that its default is this one.
@@ -92,8 +97,9 @@ The backend serves from its SDK's state, which follows the indexing service's st
 
 - `trades` and `klines` (2), `order`, `openOrders`, `allOrders` and `myTrades` (4.3), and `rebates` (5.4) carry
   `asOfBlock` in its place: their rows are the indexing service's at the block it read them at (or, for `klines`, the
-  backend's own candles up to the last block its fills job read), which places them; the view's block only bounds the
-  indexing service's read from below (`minBlock` below; IS API.md 1.4);
+  backend's own candles, complete up to that block, which can stay below the newest block its fills job read while
+  the job catches up), which places them; the view's block only bounds the indexing service's read from below
+  (`minBlock` below; IS API.md 1.4);
 - `/v1/info` (1.1) and `/v1/ready` (1.7) are the task's, of every chain at once, not one chain's state, and the
   Telegram alerts' paths (`POST /v1/alerts/tg` and `POST /v1/alerts/tg/unlink`) the bot's;
 - an error's body (1.5).
@@ -115,7 +121,7 @@ Body: `{ "code": number, "msg": string, "details": object | null }`, as Binance'
 
 | HTTP | code | When |
 | --- | --- | --- |
-| 400 | -1100 | a malformed or out-of-range parameter, or an unknown or repeated one (a query parameter or a body field; `details.param`) |
+| 400 | -1100 | a malformed or out-of-range parameter, or an unknown or repeated one (a query parameter or a body field; `details.param`); a request that names more than one market or order, a symbol written for markets of more than one pair (1.3) or a sub-order that orders of more than one version or maker match (4.3), `details.param` a field that would name one |
 | 400 | -1013 | `unenforceable`: a bound the request does not read, or one the chain would not hold for the calldata built (TRANSACTIONS.md 1; `details.constraint`) |
 | 400 | -2010 | a LIMIT_MAKER that would cross at the view's block (TRANSACTIONS.md 3, "Crossing") |
 | 400 | -2011 | nothing to cancel, amend or claim: the order is not the user's, not live, or has nothing to claim |
@@ -136,10 +142,14 @@ refusals of a take, OI 3) answers as follows. `the amount` is the request's amou
 | Refusal | Answer |
 | --- | --- |
 | a request no row of 3.1 allows | 400 -1100, `details.param` the parameter that makes it none |
-| a request that needs two main transactions | 400 -1100, `details.param` `type` |
+| a request that needs two main transactions (a ladder that changes some sub-orders and drops others, or one of a slot that rests in an older version, TRANSACTIONS.md 3, "Ladders") | 400 -1100, `details.param` `type` |
+| a ladder's modify without its `mask` | 200, a preview (3.6) |
+| a ladder's `mask` that is not the indices its call acts on | 400 -1100, `details.param` `mask` |
 | a build without a bound its request requires (TRANSACTIONS.md 1: a take's, an amend's `maxIn`) | 200, a preview (3.6) |
-| a bound the request does not read; a hard constraint no allowed entry enforces | 400 -1013, `details.constraint` |
+| a bound the request does not read (refused first: TRANSACTIONS.md 1); a hard constraint no allowed entry enforces | 400 -1013, `details.constraint` |
+| a deadline at or before the time of the view's block (TRANSACTIONS.md 3, "Deadline") | 400 -1100, `details.param` `deadline` |
 | nothing to cancel, amend or claim | 400 -2011 |
+| a batch claim that names a sub-order's index, from an SDK of 0.6.0 or later (TRANSACTIONS.md 3, "A batch claim names its slot") | 400 -1100, `details.param` `index` |
 | a LIMIT_MAKER that would cross | 400 -2010 |
 | a market the view does not hold | 404 -1121 |
 | a version the view does not hold; an amend of an order whose version is not the market's current one (`MarketFrozen`); a rest whose market word is not its market's current one (`UnknownMarket`) | 400 -1100, `details.param` `version` |
@@ -214,8 +224,9 @@ levels alone.
 
 **Klines** come from the backend's database only: the candles of the final fills, and those of the fills above the final
 watermark, both written by the backend's fills job from the indexing service's fill feed (IS API.md 5.2). They carry
-`asOfBlock`, the last block the job read, in place of the task's view: null before the job has started the deployment's
-watermark, and the first block of the indexing service's history (its fill feed's `meta.historyFrom.block`,
+`asOfBlock`, the block the candles are complete up to, in place of the task's view; while the job catches up, it can
+stay below the newest block the job read, and the candles of later blocks come once it has read them all. It is null
+before the job has started the deployment's watermark, and the first block of the indexing service's history (its fill feed's `meta.historyFrom.block`,
 IS API.md 1.3) − 1 from then until its first pass. Spans are aligned to the unix epoch (UTC): a `5m` span starts at a
 multiple of 300 seconds. With `startTime`, the candles are the first `limit` from the first span starting at or after
 it; without, the latest `limit`; either way up to the span holding `endTime`, by default the latest candle (now in block
@@ -293,6 +304,9 @@ default a configured value, 50 unless set) and `from` and `via` (a clone of `fro
 `from`). With `from`, the quote leaves out the orders of the request's maker, the wallet or the clone it goes `via`,
 as its build does (TRANSACTIONS.md 3, "Own orders"), so that its fills are the build's at the same view. Without it the
 quote is of every order, and may hold the caller's own, which its build then leaves out: their results can differ.
+A quote takes no limit and no version: it walks to the depth the request needs and picks its version itself (below),
+and suggests the limit (`suggestedBounds`). A quote within a limit, or of one version, is a thick SDK's to make on its
+own book; a thin SDK refuses one before it asks, never sending a quote that would ignore them.
 
 Answers:
 
@@ -369,7 +383,7 @@ from a source the backend does not control.
 | `POST order/build` | `from`, the market, `side`, `type`, `timeInForce`, the amount (`quantity` or `quoteOrderQty`, 3.2), `limitTick` or `price` (required for every take and every `LIMIT`), `version` (required for every take, and for a `LIMIT GTC` that crosses at the view, whose fills are a take: the quote's, 3.4), `maxIn` and `minOut` (required on the router rows), `maxExtraOut`, `maxUnspent` or `maxUnsold` (required where 3.5 lists them), `funding`, `deadline`, `via` (a clone of `from`, or none), `approval` (`exact` or `unlimited`); on the router rows only, `nativeIn` and `unwrapOut` (booleans, default false: native ETH in, `msg.value = amountIn`, and the WETH out unwrapped to ETH, TRANSACTIONS.md 2, 5) |
 | `POST order/amend/build` | `from`, the market, the order, new `tick` or `price`, new `quantity`, `funding`, `maxIn` (required: without it, a preview), `via` |
 | `POST order/cancel/build`, `POST order/claim/build` | `from`, the market, the order, `release` (`book` or `wallet`; for a clone, `Internal` or `OwnerWallet`; default `book`), `via`; `funding` is accepted and not read |
-| `POST ladder/build` | `from`, the market, `slot`, `orders` (four entries by index, each `{ side, tick, quantity }` or null), `mask` (the sub-orders a modify may change: TRANSACTIONS.md 5), `funding`, `via` |
+| `POST ladder/build` | `from`, the market, `slot`, `orders` (four entries by index, each `{ side, tick, quantity }` or null), `mask` (the indices the ladder's call acts on, required for a modify: TRANSACTIONS.md 3, "Ladders"), `funding`, `via` |
 | `POST account/deposit/build` | `from`, `token` (the token's address), `amount` (above 0), `via` (a clone of `from`, or none), `approval` (`exact` or `unlimited`) |
 | `POST account/withdraw/build` | `from`, `token`, `amount` (above 0 and below 2^256 − 1, TRANSACTIONS.md 2), `via` |
 
@@ -378,12 +392,15 @@ Every body also carries `sdkVersion` (1.1), and every bound of 3.5 the user conf
 each held or refused as TRANSACTIONS.md 1's table says for the request (an amend's, a cancel's and a claim's `version`
 is the order's, and an amend's `price` its new price). The market is `marketId`, or `symbol`, whose default market it
 names (1.3); `marketId` wins. The order is `kind` `"pool"` with `version` and `position`, or `kind` `"batch"` with
-`version`, `slot` and `index`, all fields of the body; a pool order may be named by its `orderId` instead (`pos | tag`,
-OI 1.4), whose tag gives its version. A ladder's `side` is `BUY` or `SELL`, its `quantity` an amount (1.2). The backend
-picks a ladder's call (post, replace, modify or cancel) from the slot's state at the view (OI 6, "Batch slots"),
-building a modify only when the request names its `mask`. A deposit or a withdrawal carries no market: an account is per
-token. Their answers are those of every build: a deposit has its token's approval group (TRANSACTIONS.md 4), a
-withdrawal none; `enforced.maxIn` is a deposit's `amount` (TRANSACTIONS.md 2, "Deposits and withdrawals").
+`version`, `slot` and `index`, all fields of the body; a claim names a batch slot as `kind` `"slot"` with `version` and
+`slot`, and a sub-order by its `index` only from an SDK before 0.6.0, for which it is its slot's (TRANSACTIONS.md 3, "A
+batch claim names its slot"); a pool order may be named by its `orderId` instead (`pos | tag`, OI 1.4), whose tag gives
+its version. A ladder's `side` is `BUY` or `SELL`, its `quantity` an amount (1.2). The backend picks a ladder's call
+(post, modify or cancel) from the slot's state at the view, as TRANSACTIONS.md 3, "Ladders", says: a modify only for a
+request whose `mask` names exactly the indices it changes, never a replace, and a request that both changes and drops
+sub-orders refused. A deposit or a withdrawal carries no market: an account is per token. Their answers are those of
+every build: a deposit has its token's approval group (TRANSACTIONS.md 4), a withdrawal none; `enforced.maxIn` is a
+deposit's `amount` (TRANSACTIONS.md 2, "Deposits and withdrawals").
 
 Each answers:
 
@@ -428,11 +445,14 @@ Each answers:
   the action's own fields: an order's `side`, `type`, `timeInForce`, its amount, `quantity` or `quoteOrderQty`, and
   `nativeIn` and `unwrapOut` (false unless given);
   an amend's `order` (`{ kind, version, position }` or `{ kind, version, slot, index }`, an `orderId` read into its
-  version and position), `tick` and `quantity`; a cancel's or a claim's `order` and `release`; a ladder's `slot`,
-  `orders` and `mask`; a deposit's or a withdrawal's `token` and `amount`, with `marketId` and `funding` null.
+  version and position), `tick` and `quantity`; a cancel's or a claim's `order` and `release`, a batch claim's order
+  `{ kind: "slot", version, slot }`; a ladder's `slot`,
+  `orders` and `mask`; a deposit's or a withdrawal's `token` and `amount`, with `marketId` and `funding` null;
+- `missing`: `[]`, the bounds a build lacks, which only a preview has (below).
 
-A build without a bound its request requires (3.5; TRANSACTIONS.md 1) is a preview: `200` with `view` and `intent`,
-and every other field null.
+A build without a bound its request requires (3.5; TRANSACTIONS.md 1) is a preview: `200` with `view`, `intent` and
+`missing`, the bounds it lacks, every one at once, in TRANSACTIONS.md 1's order (`limitTick`, `maxIn`, `minOut`, the
+rounding bound, then `version`), or a ladder's `mask` (TRANSACTIONS.md 3, "Ladders"), and every other field null.
 
 **Which version an order lands in.** A `place`, and the rest of a `takeThenRest`, land in the market's version current
 **at inclusion** (core `_checkCurrent`, `takeThenRest`'s `_current`). When the market moves to a new version between
@@ -495,10 +515,19 @@ view (`minBlock`, IS API.md 1.4), and carries `asOfBlock`, the block it read at.
   `symbol`, optional), `before` (a page's `next`) and `limit` (1 to 1,000, default 100) and answers `{ asOfBlock,
   orders, next }`, its cursors the indexing service's (1.6). The two lists together hold every order of the wallet:
   unlike Binance's, `allOrders` holds no open order.
-- `order`: a market, and `orderId` (a pool order) or `slot` and `index` (a batch sub-order): `{ asOfBlock, order }`.
-  It is looked for among the wallet's open orders of the market, every page of them up to 10,000, then among its
+- `order`: a market, and `orderId` (a pool order) or `slot`, `index`, `version` and `maker` (a batch sub-order):
+  `{ asOfBlock, order }`. A pool order's id names its version, and its position holds one order at a time (OI 1.4); a
+  sub-order is its maker's in its version (OI 5.3), so the wallet and its Broker clones, or two versions of the
+  market, can each hold one at the same slot and index. `maker` is the account holding it, the wallet or one of its
+  Broker clones at the view (an order's `maker`, below); another answers `400 -1100` (`details.param` `maker`). The
+  order is looked for among the wallet's open orders of the market, every page of them up to 10,000, then among its
   latest 1,000 closed ones of the market; an order outside them answers `404 -2013`, as does none. Of a sub-order's
-  incarnations, the latest found is the answer: the open one, else the latest closed.
+  incarnations, the latest found is the answer: the open one, else the latest closed. A sub-order named without its
+  `version` or its `maker` is looked for in both lists whole, and when the orders that match are of more than one
+  version or maker, the request is refused (`400 -1100`, `details.param` the first of `version` and `maker` they
+  differ in), never answered with one of them. It is refused the same way when the wallet's open orders in the market
+  run past 10,000, the most the backend reads, since an order beyond them may match (`details.param` names the first
+  of `version` and `maker` the query lacks).
 - `myTrades`: the wallet's trades newest first, from its history's fills, market orders and swaps (IS API.md 6.3,
   `kinds=fill,market,swap`), with the same market, `before` and `limit` as `openOrders` and the same answer, `{
   asOfBlock, trades, next }`. `limit` counts the indexing service's history rows: a swap's row is one trade per take
@@ -707,7 +736,7 @@ connection (7). A stream is named `<marketId>@depth`, `<marketId>@depth@crossing
 | `<marketId>@depth` | the levels a block changed against the levels last read: `{ bids, asks, jitBids, jitAsks }`, each level `[price, tick, baseAmount]` as in `GET depth` (its JIT levels apart, as there), `baseAmount` the level's new total, `"0"` for a level that emptied, best first; its view the view the levels were read at, the levels and the view of one read of the state. After a rollback, the changes are against the levels at the rollback message's view |
 | `<marketId>@depth@crossing` | as `@depth`, of the levels `GET depth?crossing=true` reads: crossing orders included (IS STATE.md 5), so that a client can keep a crossed book as the block changes it |
 | `<marketId>@trade` | one message per fill of the market, as a row of `trades`, from the blocks the task applies from its stream (their `Take` logs and fill rows: `taker` the take's owner, and `maker` and `makerOwner` the fill's, as its state's rows carry them, IS EVENTS.md 7.2, 1.4; `rebate` olobook-core's per fill, IS ALGORITHMS.md 6); its view the fill's block's |
-| `<marketId>@kline_<interval>` | `{ asOfBlock, kline }`: the newest candle, read as `GET klines` reads it, when it changed; the task looks after each block of its view and every second whether the fills job moved `asOfBlock` on, since the candles follow the view a little behind it |
+| `<marketId>@kline_<interval>` | `{ asOfBlock, kline }`: the newest candle, read as `GET klines` reads it, when it changed; the task looks after each block of its view and every second whether the fills job moved `asOfBlock` on, since the candles follow the view a little behind it. A candle read at an `asOfBlock` below the highest the stream read is older than one it may have sent: while the fills job catches up, nothing is sent until `asOfBlock` is back |
 | `<address>@user` | `{ orders, account, trades, tradesComplete }`: the wallet's open orders (`openOrders`' rows, the first 1,000), its `GET account` answer (5.1), and its trades, `myTrades`' rows (4.3, of every market) of the blocks above the view of the wallet's previous message and up to this message's view, newest first, at most 100, from one page of 100 rows of its history: the stream's first message of the wallet, or its first after the wallet had no subscriber, from the first block that named it, and after a `rollback` above its `toBlock` at most. `tradesComplete` is false when that page may not hold them all, and the client reads them with `myTrades`. Each of `orders`, `account` and `trades` is null (and `tradesComplete` false) when the indexing service could not be read for it; trades not read come with the wallet's next message. All are read again at the view after each block that names the wallet: as a fill's, an order event's, a batch call's or a take's owner, maker or taker (a trade of the wallet names it so), as an address whose book balance it may have changed, or as a book Transfer's sender or recipient. A wallet named again while its read is in flight is read once more after it, at the view then |
 
 A stream's message is `{ stream, view, data }`. A rollback is one message on every connection that has a
@@ -721,10 +750,15 @@ so a slow read holds none of them back.
 answers with a pong, as WebSocket libraries do by themselves. The load balancer's idle timeout is four times this
 interval, so it never closes a connection that is alive.
 
-**Closes.** A task closes its connections with code 1012 when it stops, with 4410
-when it switches to a new generation, and with 1013 a connection that fell behind its messages (a task holds a bounded
-number of messages for each); the load balancer may also close a connection. A client treats any close the same
-way: it reconnects, to whichever task the load balancer picks, subscribes again, and re-aligns each stream:
+**Closes.** A connection that stays open has missed none of its streams' messages and no rollback: a task that cannot
+send it one closes it instead. A task closes its connections with code 1012 when it stops, with 4410 when it switches
+to a new generation, and with 1013 a connection that fell behind its messages (a task holds a bounded number of
+messages for each), and every connection of a chain with 1013 when it could not make a message of one of its
+streams. It also closes every connection of a chain with 1013 when it fell behind the events of the
+chain's state itself (it holds a bounded number of those too), since an event it missed may have been any stream's
+message, a rollback or a switch; with 4410 when the state switched to a new generation meanwhile. The load balancer
+may also close a connection. A client treats any close the same way: it reconnects, to whichever task the load
+balancer picks, subscribes again, and re-aligns each stream:
 
 - **`@depth`.** It reads `GET depth` and applies only the messages whose `view.block` is above the answer's. A
   `rollback` message is handled the same way, since a level's change cannot be undone from the messages alone.

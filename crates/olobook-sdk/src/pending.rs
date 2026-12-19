@@ -1,6 +1,7 @@
 //! Pending transactions, on the client (BACKEND_API 4.1: PENDING_TX, FAILED, MINED, DROPPED): every transaction the
 //! wallet signed is kept from the moment it is signed, its hash, nonce and the build's intent, whether or not the node
-//! took it; and a transaction's result per entry (4.2, [`outcome`], and [`result`] with the facts it reads on the
+//! took it; the nonces handed to a wallet, held until the node counts them or they are given back (`crate::send`, the
+//! nonces); and a transaction's result per entry (4.2, [`outcome`], and [`result`] with the facts it reads on the
 //! node).
 
 mod outcome;
@@ -39,10 +40,20 @@ pub struct PendingTx {
     pub value: U256,
 }
 
-/// The transactions this SDK signed and still follows.
+/// The transactions this SDK signed and still follows, and the nonces it handed to a wallet: the sends through one
+/// `PendingTxs` never hand two transactions of one sender on one chain the same nonce (`crate::send`, the nonces).
 #[derive(Debug, Default)]
 pub struct PendingTxs {
     inner: Mutex<Vec<PendingTx>>,
+    nonces: Mutex<BTreeMap<(u64, Address), Nonces>>,
+}
+
+/// A sender's nonces on a chain: the highest count of its transactions the node gave, below which none is handed out,
+/// and those handed out at or above it, each held by its signed transaction's hash, or by none while the wallet has it.
+#[derive(Debug, Default)]
+struct Nonces {
+    floor: u64,
+    held: BTreeMap<u64, Option<B256>>,
 }
 
 impl PendingTxs {
@@ -67,12 +78,65 @@ impl PendingTxs {
             .clone()
     }
 
-    /// Forgets a transaction (its result read, or the user dismissed it).
+    /// Forgets a transaction (its result read, or the user dismissed it) and gives back the nonce it holds. No status
+    /// proves that a transaction the node did not say it took will not land: forgotten, its nonce goes to a later
+    /// transaction of its sender, and the two replace each other if both reach a node.
     pub fn forget(&self, hash: B256) {
-        self.inner
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .retain(|tx| tx.hash != hash);
+        let mut txs = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        for tx in txs.iter().filter(|tx| tx.hash == hash) {
+            self.release_nonce(tx.intent.chain_id, tx.from, tx.nonce, Some(hash));
+        }
+        txs.retain(|tx| tx.hash != hash);
+    }
+
+    /// The nonce a transaction of `from` on `chain` goes to the wallet at, held from now on by none: the lowest at or
+    /// above both `counted`, the node's count of the sender's transactions (its pool's included), and every count the
+    /// node gave before, that is not held. Those below are let go: the node counted them.
+    pub(crate) fn take_nonce(&self, chain: u64, from: Address, counted: u64) -> u64 {
+        let mut nonces = self.nonces.lock().unwrap_or_else(PoisonError::into_inner);
+        let sender = nonces.entry((chain, from)).or_default();
+        sender.floor = sender.floor.max(counted);
+        sender.held = sender.held.split_off(&sender.floor);
+        let mut nonce = sender.floor;
+        for taken in sender.held.keys() {
+            if *taken != nonce {
+                break;
+            }
+            // One nonce a transaction: below u64::MAX for any account.
+            nonce = nonce.saturating_add(1);
+        }
+        sender.held.insert(nonce, None);
+        nonce
+    }
+
+    /// A transaction signed at a nonce taken for it: kept until forgotten, and its nonce held by its hash.
+    pub(crate) fn record_signed(&self, tx: PendingTx) {
+        let mut nonces = self.nonces.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(holder) = nonces
+            .get_mut(&(tx.intent.chain_id, tx.from))
+            .and_then(|sender| sender.held.get_mut(&tx.nonce))
+        {
+            *holder = Some(tx.hash);
+        }
+        drop(nonces);
+        self.record(tx);
+    }
+
+    /// Gives back a nonce, if `holder` still holds it: the hash of the signed transaction that does, or none for one
+    /// the wallet signed nothing at.
+    pub(crate) fn release_nonce(
+        &self,
+        chain: u64,
+        from: Address,
+        nonce: u64,
+        holder: Option<B256>,
+    ) {
+        let mut nonces = self.nonces.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(sender) = nonces.get_mut(&(chain, from))
+            && sender.held.get(&nonce) == Some(&holder)
+        {
+            sender.held.remove(&nonce);
+        }
     }
 }
 

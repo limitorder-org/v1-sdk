@@ -194,8 +194,16 @@ pub enum OrderLookup {
         /// `orderId`, `pos | tag << 206` (OLO_INDEXING 1.4).
         order_id: U256,
     },
-    /// A batch sub-order by its slot and index.
+    /// A batch sub-order by its version, its maker, its slot and its index. A sub-order is its maker's in its version
+    /// (OLO_INDEXING 5.3), so the wallet and its Broker clones, or two versions of a market, can each hold one at the
+    /// same slot and index: the lookup names which, and the backend refuses one that leaves more than one order to
+    /// match (`400 -1100`, BACKEND_API 4.3).
     Batch {
+        /// `version`: the market's version the sub-order is in.
+        version: VersionNo,
+        /// `maker`: the account holding it, the wallet or one of its Broker clones at the view (an [`Order`]'s
+        /// `maker`); another account answers `400 -1100` (BACKEND_API 4.3).
+        maker: Address,
         /// `slot`.
         slot: Slot,
         /// `index`.
