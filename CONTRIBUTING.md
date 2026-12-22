@@ -98,3 +98,16 @@ CI runs exactly it.
   _check.sh (`cargo deny`); review_
 - **R30.** The code, documentation and tests of one change are one change, which names the specification sections it
   follows, or says why none changed. _review_
+- **R32.** The minimum Rust version is declared and built, not assumed: `rust-version` in `[workspace.package]` is the
+  oldest compiler that builds `olobook-core` and `olobook-sdk`, with or without the `alloy` feature. Today it is 1.94.1,
+  which alloy 2.8.0 declares and cargo enforces on a caller of the feature; the code itself builds on older compilers,
+  down to 1.90, the lowest the other dependencies accept. `rust-toolchain.toml` is the development toolchain, newer, and
+  is not the minimum. The gate builds both configurations with exactly the declared version, from `Cargo.lock`, with
+  cargo's own check of the dependencies' `rust-version` on. Raising the minimum is a deliberate change of its own, made
+  only when something needs it: a dependency bump that raises a dependency's `rust-version`, or a language or library
+  feature the code uses that a release added. The change moves the declared value, the README's sentence that names it,
+  and carries a CHANGELOG entry, since a caller on an older compiler can no longer build; the gate's step
+  (`scripts/check/msrv.sh`) names the version it failed on. The minimum is lowered the same way, when a build on the
+  lower version passes (`cargo +<version> check --locked -p olobook-core -p olobook-sdk [--features alloy]`), and not
+  otherwise.
+  _check.sh (`msrv.sh`); review_

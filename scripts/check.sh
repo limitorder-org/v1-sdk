@@ -33,6 +33,10 @@ cargo clippy -p olobook-sdk --features alloy --all-targets --locked -- -D warnin
 step "the alloy feature: tests"
 cargo test -p olobook-sdk --features alloy --lib --locked -- alloy
 
+# The declared minimum Rust version (R32): the library crates built with exactly it, on a toolchain it installs.
+step "minimum Rust version (R32)"
+scripts/check/msrv.sh
+
 step "core layers (R1)"
 scripts/check/layers.sh
 

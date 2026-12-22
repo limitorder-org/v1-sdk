@@ -5,6 +5,16 @@ What each release of this repository changes for a caller, newest first. Each re
 (`olobook_core::REDUCER_VERSION`) or a change a caller's code must follow is a new minor version, and anything else a
 new patch version.
 
+## v0.6.1
+
+- The minimum Rust version is declared as it is: 1.94.1 for `olobook-core` and `olobook-sdk` (`rust-version`), with or
+  without the `alloy` feature, where it said 1.100, the version the repository is developed with. A caller on a
+  compiler from 1.94.1 up can now depend on them, and cargo no longer refuses them below 1.100. 1.94.1 is what alloy
+  2.8.0 declares and cargo enforces on a caller of the `alloy` feature; the code itself builds on somewhat older
+  compilers, but is declared at the one version the repository builds and checks with. A later release that raises it
+  says so here.
+- No change to the reducer, to the API's forms or to a type: no caller's code changes.
+
 ## v0.6.0
 
 ### Migrating from v0.5

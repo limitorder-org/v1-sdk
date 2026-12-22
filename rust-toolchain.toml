@@ -1,4 +1,5 @@
-# Pinned, not "stable": the gate runs clippy with -D warnings, so a floating channel would turn CI red
+# The development toolchain, not the minimum Rust a caller needs (that is `rust-version` in Cargo.toml; CONTRIBUTING.md
+# R32). It is pinned, not "stable": the gate runs clippy with -D warnings, so a floating channel would turn CI red
 # whenever a release adds a lint. Moving this line is a deliberate change that clears the new lints.
 # The indexing service and the backend use the same version.
 [toolchain]

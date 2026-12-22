@@ -5,9 +5,13 @@ resolver = "3"
 members = ["crates/olobook-conformance", "crates/olobook-core", "crates/olobook-sdk"]
 
 [workspace.package]
-version = "0.6.0"
+version = "0.6.1"
 edition = "2024"
-rust-version = "1.100"
+# The oldest Rust a caller can build the library crates with, with or without the `alloy` feature: the version alloy
+# 2.8.0 declares for it, which cargo enforces on a caller (the code itself builds on older compilers, down to 1.90,
+# ruint's minimum). `scripts/check/msrv.sh` builds with exactly this version. The development toolchain is
+# rust-toolchain.toml's, a newer one; raising this value is a deliberate change (CONTRIBUTING.md R32).
+rust-version = "1.94.1"
 license = "MIT"
 repository = "https://github.com/limitorder-org/v1-sdk"
 publish = false

@@ -49,6 +49,13 @@ repository as a git dependency:
 olobook-core = { git = "https://github.com/limitorder-org/v1-sdk", rev = "<commit>" }
 ```
 
+## Minimum Rust version
+
+`olobook-core` and `olobook-sdk`, with or without the `alloy` feature, build with Rust 1.94.1 and later
+(`rust-version` in `Cargo.toml`), the version alloy 2.8.0 declares; a release that raises it says so in
+[CHANGELOG.md](CHANGELOG.md). The toolchain of `rust-toolchain.toml` is newer: it is the one the repository is developed
+with, not a requirement of a caller.
+
 ## Changes
 
 What each version changes for a caller is in [CHANGELOG.md](CHANGELOG.md), newest first.
@@ -155,13 +162,14 @@ Some fixtures are not published, and neither are the tests that read them.
 scripts/check.sh
 ```
 
-CI (`.github/workflows/check.yml`) runs exactly this: rustfmt, clippy with `-D warnings`, the tests (cargo-nextest),
-the doctests, cargo-deny, the core's wasm32 build and dependency tree, the layers, file lengths, the spec references of
-every module and test, the markers, and clippy and the tests of the `alloy` feature, which the steps before leave off; no
-test passes without a file it needs. It needs:
+CI (`.github/workflows/check.yml`) runs exactly this: rustfmt, clippy with `-D warnings`, the tests (cargo-nextest), the
+doctests, cargo-deny, the core's wasm32 build and dependency tree, the layers, file lengths, the spec references of
+every module and test, the markers, and clippy and the tests of the `alloy` feature, which the steps before leave off,
+and the minimum Rust version; no test passes without a file it needs. It needs:
 
 - the Rust toolchain of `rust-toolchain.toml` (1.100.0, with the wasm32 target), which rustup installs on the first
-  cargo call;
+  cargo call. It is the development toolchain; the oldest Rust a caller can build with is lower, 1.94.1
+  (`rust-version` in `Cargo.toml`), and the gate builds with exactly that, installing it as it needs;
 - cargo-nextest and cargo-deny;
 - anvil (Foundry 1.8.5) on the `PATH`: the script sets `OLOBOOK_REQUIRE_ANVIL=1`, so a missing anvil fails the tests
   that need it. No test reaches the internet.
