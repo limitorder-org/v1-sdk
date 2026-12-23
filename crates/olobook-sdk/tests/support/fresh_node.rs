@@ -43,6 +43,7 @@ pub(crate) fn start(chain_id: u64) -> Option<Node> {
     let child = Command::new("anvil")
         .args(["--host", "127.0.0.1", "--port", &port.to_string()])
         .args(["--chain-id", &chain_id.to_string(), "--silent"])
+        .arg("--no-request-size-limit")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()

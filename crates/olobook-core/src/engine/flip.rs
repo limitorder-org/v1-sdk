@@ -62,6 +62,26 @@ pub struct FlipOutcome {
     pub grown: Vec<(Pos, bool)>,
 }
 
+/// Why a clone refuses its strategy's call (BROKER_HOSTING "Operators").
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum CannotAct {
+    /// The clone is paused.
+    #[error("the clone is paused")]
+    Paused,
+    /// The strategy has no seat on the clone, never given or retired.
+    #[error("the strategy has no seat on the clone")]
+    NoSeat,
+    /// The strategy's seat has expired.
+    #[error("the strategy's seat on the clone has expired")]
+    Expired,
+    /// The seat has not every action the call needs.
+    #[error("the strategy's seat on the clone lacks an action")]
+    Action,
+    /// The seat does not have the market.
+    #[error("the strategy's seat on the clone lacks the market")]
+    Market,
+}
+
 /// Why a flip reverts (the router skips it).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum FlipRevert {
@@ -77,9 +97,9 @@ pub enum FlipRevert {
     /// `UnknownMarket()`: `C` is not the market's current C.
     #[error("UnknownMarket")]
     UnknownMarket,
-    /// The clone's own checks: paused, or the strategy's seat retired, expired, without the action or the market.
-    #[error("the clone refused the strategy's call")]
-    NotOperator,
+    /// The clone's own checks of the strategy's call.
+    #[error("the clone refused the strategy's call: {0}")]
+    NotOperator(CannotAct),
     /// Every probe busy (the book's `SlotBusy`).
     #[error("SlotBusy")]
     SlotBusy,
@@ -127,22 +147,45 @@ struct Flipper {
 }
 
 impl Flipper {
+    /// The strategy of `pair`, for its clone, at the time `now`.
+    fn of(view: &Overlay<'_>, pair: &FlipPair, now: u64) -> Result<Self, FlipRevert> {
+        let book = view.state().book();
+        let strategy = book.strategy(pair.strategy).ok_or(FlipRevert::Unknown)?;
+        let market = book
+            .market(pair.market_id)
+            .ok_or(FlipRevert::UnknownMarket)?;
+        Ok(Self {
+            strategy: pair.strategy,
+            clone: strategy.broker,
+            pair_id: pair.pair_id,
+            market: pair.market_id,
+            now,
+            min_quote: market.min_quote,
+        })
+    }
+
     /// The clone's checks of one call of the strategy (BROKER_HOSTING "Operators": seated, unexpired, the entry's
     /// actions, the market; the clone not paused).
     fn authorize(&self, view: &Overlay<'_>, needs: u16) -> Result<(), FlipRevert> {
         let book = view.state().book();
-        let broker = book.broker(self.clone).ok_or(FlipRevert::NotOperator)?;
-        let seat = book
+        let refused = |why| Err(FlipRevert::NotOperator(why));
+        if book.broker(self.clone).is_none_or(|broker| broker.paused) {
+            return refused(CannotAct::Paused);
+        }
+        let Some(seat) = book
             .delegate((self.clone, self.strategy))
-            .ok_or(FlipRevert::NotOperator)?;
-        let allowed = seat.all_markets || seat.market_permissions.get(&self.market) == Some(&true);
-        if broker.paused
-            || seat.retired
-            || seat.expiry <= self.now
-            || seat.actions & needs != needs
-            || !allowed
-        {
-            return Err(FlipRevert::NotOperator);
+            .filter(|seat| !seat.retired)
+        else {
+            return refused(CannotAct::NoSeat);
+        };
+        if seat.expiry <= self.now {
+            return refused(CannotAct::Expired);
+        }
+        if !seat.all_markets && seat.market_permissions.get(&self.market) != Some(&true) {
+            return refused(CannotAct::Market);
+        }
+        if seat.actions & needs != needs {
+            return refused(CannotAct::Action);
         }
         Ok(())
     }
@@ -347,14 +390,7 @@ fn run(
     if view.was_flipped(call.strategy, call.pair_id) {
         return Ok(FlipOutcome::default());
     }
-    let who = Flipper {
-        strategy: call.strategy,
-        clone: strategy.broker,
-        pair_id: call.pair_id,
-        market: hop.0,
-        now,
-        min_quote: market.min_quote,
-    };
+    let who = Flipper::of(view, &pair, now)?;
     let min_eligible = strategy.min_eligible_filled;
     if src == hop.1 {
         flip_pair(view, &who, hop, &pair, (call.probes, min_eligible))
@@ -370,7 +406,7 @@ fn run(
     }
 }
 
-/// `_flipPair` in `C`'s version.
+/// `_flipPair` in `C`'s version: `min_eligible` the policy's for a flip, 0 for an `amendPair`.
 fn flip_pair(
     view: &mut Overlay<'_>,
     who: &Flipper,
@@ -533,6 +569,9 @@ fn move_pair(
     }
     Ok(out)
 }
+
+mod amend;
+pub(in crate::engine) use amend::{LegAfter, PROBE_SHIFT, amend_pair};
 
 #[cfg(test)]
 mod tests;

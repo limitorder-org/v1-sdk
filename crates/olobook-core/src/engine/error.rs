@@ -25,7 +25,8 @@ pub enum TakeRefusal {
     /// A sell whose fee is at least its quote.
     #[error("SellBelowFee")]
     SellBelowFee,
-    /// A takeThenRest with something left and a limit that is no maker tick.
+    /// An order to rest at a tick that is no maker tick: a takeThenRest's with something left, a place's, an amend's or
+    /// one of a ladder's.
     #[error("TickOutOfRange")]
     TickOutOfRange,
     /// A takeThenRest whose rest rests and whose key is not its market's K exactly.
@@ -50,8 +51,8 @@ pub enum EngineError {
     /// A version the state does not hold.
     #[error("unknown version {1} of market {0}")]
     UnknownVersion(MarketId, VersionNo),
-    /// The book would refuse the take built.
-    #[error("the take is refused: {0}")]
+    /// The book would refuse the call built.
+    #[error("the book would refuse the call: {0}")]
     Refused(#[from] TakeRefusal),
     /// No order on offer to the request (OLO_INDEXING 6: a request with nothing executable is refused).
     #[error("nothing executable")]

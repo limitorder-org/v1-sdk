@@ -143,9 +143,9 @@ mod runs {
     }
 
     /// Spec: TRANSACTIONS 5 (the SDK's own configuration of the chain): `thin_order` takes the book and the router from
-    /// `OLO_BOOK` and `OLO_ROUTER`, the Broker factory from `OLO_BROKER_FACTORY` and WETH's id from `OLO_WETH_ID` if set,
-    /// and without the book or the router names the variable, the developer docs' page that lists the contracts and
-    /// `thin_contracts`, which prints the backend's list
+    /// `OLO_BOOK` and `OLO_ROUTER`, the two factories from `OLO_BROKER_FACTORY` and `OLO_FLIP_FACTORY` and WETH's id
+    /// from `OLO_WETH_ID` if set, and without the book or the router names the variable, the developer docs' page that
+    /// lists the contracts and `thin_contracts`, which prints the backend's list
     #[test]
     fn thin_order_takes_the_contracts_from_its_environment() {
         let set = |name: &str| match name {
@@ -157,8 +157,21 @@ mod runs {
         assert_eq!(config.chain_id, 1);
         assert_eq!(config.book, Address::repeat_byte(0xb0));
         assert_eq!(config.router, Address::repeat_byte(0xa0));
-        assert_eq!(config.broker_factory, None);
+        assert_eq!((config.broker_factory, config.flip_factory), (None, None));
         assert_eq!(config.weth, None);
+        let with_factories = |name: &str| match name {
+            "OLO_BROKER_FACTORY" => Some(format!("{:#x}", Address::repeat_byte(0xbf))),
+            "OLO_FLIP_FACTORY" => Some(format!("{:#x}", Address::repeat_byte(0xf1))),
+            _ => set(name),
+        };
+        let config = thin_order::contracts(1, with_factories).unwrap();
+        assert_eq!(
+            (config.broker_factory, config.flip_factory),
+            (
+                Some(Address::repeat_byte(0xbf)),
+                Some(Address::repeat_byte(0xf1))
+            )
+        );
         let with_weth = |name: &str| match name {
             "OLO_WETH_ID" => Some("3".to_owned()),
             _ => set(name),

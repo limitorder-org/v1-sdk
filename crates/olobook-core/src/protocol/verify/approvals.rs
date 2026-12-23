@@ -72,7 +72,7 @@ fn approve_of(index: usize, tx: &UnsignedTx) -> Result<(Address, U256), Refusal>
     }
     match decode_call(Target::Token, &tx.data).map_err(|error| Refusal::Decode { index, error })? {
         Call::Approve { spender, amount } => Ok((spender, amount)),
-        Call::Book(_) | Call::Router(_) | Call::Broker(_) => {
+        Call::Book(_) | Call::Router(_) | Call::Broker(_) | Call::Strategy(_) => {
             Err(Refusal::Approval("not an approve"))
         }
     }

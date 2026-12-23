@@ -41,7 +41,7 @@ fn history() -> Value {
         "kind": "fill", "id": "99.3.0.0", "time": 1_699_999_990_000_u64, "tx": format!("0x{:064x}", 7),
         "marketId": 1, "version": 1, "order": { "kind": "pool", "version": 1, "pos": 1, "slot": null, "index": null },
         "side": "BUY", "tick": 26_249_990, "price": "2499.900000000000000000", "base": "100000000000000000",
-        "quote": "249990000", "rebate": "12499",
+        "quote": "249990000", "rebate": "12499", "orderListId": null,
     }] })
 }
 

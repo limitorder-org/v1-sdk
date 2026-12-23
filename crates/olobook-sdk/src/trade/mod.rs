@@ -326,7 +326,7 @@ pub fn build_thick(
 pub struct Pulled {
     /// The token's address.
     pub token: Address,
-    /// The spender: the main's target.
+    /// The spender: the main's target, but the clone for its strategy's `amendPair`, which the clone pays for.
     pub spender: Address,
     /// The need: what the main pulls at most.
     pub need: U256,

@@ -40,7 +40,14 @@ pub(super) fn deposit(intent: &Intent, call: &Call, asked: (Address, U256)) -> R
         | (Call::Broker(BrokerCall::DepositToBook { token, amount }), Some(_)) => {
             Some((*token, *amount))
         }
-        (Call::Book(_) | Call::Broker(_) | Call::Router(_) | Call::Approve { .. }, _) => None,
+        (
+            Call::Book(_)
+            | Call::Broker(_)
+            | Call::Router(_)
+            | Call::Strategy(_)
+            | Call::Approve { .. },
+            _,
+        ) => None,
     };
     named(entry, asked)
 }
@@ -56,7 +63,14 @@ pub(super) fn withdraw(
         | (Call::Broker(BrokerCall::Withdraw { token, amount }), Some(_)) => {
             Some((*token, *amount))
         }
-        (Call::Book(_) | Call::Broker(_) | Call::Router(_) | Call::Approve { .. }, _) => None,
+        (
+            Call::Book(_)
+            | Call::Broker(_)
+            | Call::Router(_)
+            | Call::Strategy(_)
+            | Call::Approve { .. },
+            _,
+        ) => None,
     };
     named(entry, asked)
 }

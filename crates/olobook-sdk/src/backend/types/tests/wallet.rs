@@ -289,15 +289,18 @@ fn an_orders_name_is_the_order_an_intent_names() {
 }
 
 /// Spec: BACKEND_API 4.3 (`myTrades`: `{ asOfBlock, trades, next }`; a fill of the wallet's order `{ id, isMaker: true,
-/// isBuyer, marketId, price, tick, base, quote, rebate, time, tx, order, version }`, `order` the order's name, 1.2; a
-/// take of its own `{ id, isMaker: false, isBuyer, marketId, averagePrice, firstPrice, firstTick, lastPrice, lastTick,
-/// base, quote, fee, time, tx, version }`; `version` the market's version it filled)
+/// isBuyer, marketId, price, tick, base, quote, rebate, time, tx, order, orderListId, version }`, `order` the order's
+/// name, 1.2, `orderListId` its Flip to Make pair, null for an order of none; a take of its own `{ id, isMaker: false,
+/// isBuyer, marketId, averagePrice, firstPrice, firstTick, lastPrice, lastTick, base, quote, fee, time, tx, version }`;
+/// `version` the market's version it filled). A service from before `orderListId` writes none of it, which reads as null
+/// does.
 #[test]
 fn my_trades_read_both_row_shapes() {
     let fill = json!({
         "id": "586.3.1", "isMaker": true, "isBuyer": false, "marketId": 4, "price": null, "tick": 4_200,
         "base": "100", "quote": "42", "rebate": "1", "time": 1_699_000_300_000_u64, "tx": format!("0x{:064x}", 7),
         "order": { "kind": "batch", "version": 2, "pos": null, "slot": 7, "index": 3 }, "version": 2,
+        "orderListId": format!("0x{:040x}:7", 0xc1),
     });
     let take = json!({
         "id": "585.2", "isMaker": false, "isBuyer": true, "marketId": 4, "averagePrice": "0.420000000000000000",
@@ -331,6 +334,7 @@ fn my_trades_read_both_row_shapes() {
                     index: Some(3),
                 },
                 version: VersionNo(2),
+                order_list_id: Some("0x00000000000000000000000000000000000000c1:7".into()),
             }),
             MyTrade::Take(OwnTake {
                 id: "585.2".into(),
@@ -353,9 +357,21 @@ fn my_trades_read_both_row_shapes() {
     assert_eq!(MyTrades::read(&grown(&body, &["trades"])).unwrap(), read);
     for row in body["trades"].as_array().unwrap() {
         for field in row.as_object().unwrap().keys() {
-            refused_without(row, field, MyTrade::read);
+            if field != "orderListId" {
+                refused_without(row, field, MyTrade::read);
+            }
         }
     }
+    let of_no_pair = |mut fill: Value| {
+        let row = fill.as_object_mut().unwrap();
+        row.insert("orderListId".into(), Value::Null);
+        let null = MyTrade::read(&fill).unwrap();
+        fill.as_object_mut().unwrap().remove("orderListId");
+        (null, MyTrade::read(&fill).unwrap())
+    };
+    let (null, missing) = of_no_pair(body["trades"][0].clone());
+    assert_eq!(null, missing);
+    assert!(matches!(null, MyTrade::Fill(fill) if fill.order_list_id.is_none()));
 }
 
 /// A Broker clone with a FlipStrategy and one delegate's seat, allowed in market 4, refused in market 5.

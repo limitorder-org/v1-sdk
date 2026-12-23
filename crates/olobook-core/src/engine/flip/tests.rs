@@ -6,8 +6,10 @@
 
 use alloy_primitives::{Address, U256};
 
+use super::amend::{LegAfter, PROBE_SHIFT, amend_pair};
 use super::*;
 use crate::derived::fixtures::*;
+use crate::protocol::calls::AmendPair;
 use crate::protocol::ids::VersionNo;
 use crate::state::test_support::logs::*;
 use crate::state::test_support::periphery_logs::*;
@@ -213,7 +215,7 @@ fn both_legs_filled_grow_each_other() {
     // Without amend the clone refuses `claimToAmendRest`: the flip reverts and the view is as it was.
     let chain = filled(8 | 1);
     let (view, out) = flip_on(&chain, 1, &call(0, 0));
-    assert_eq!(out, Err(FlipRevert::NotOperator));
+    assert_eq!(out, Err(FlipRevert::NotOperator(CannotAct::Action)));
     assert_eq!(
         order_at(&view, at(1, 1)),
         Some((clone(), true, P1, 1_000_000))
@@ -242,14 +244,14 @@ fn a_flip_calls_the_actions_of_both_its_legs() {
     let chain = filled(8 | 2);
     assert_eq!(
         flip_on(&chain, 1, &call(0, 0)).1,
-        Err(FlipRevert::NotOperator)
+        Err(FlipRevert::NotOperator(CannotAct::Action))
     );
     assert_eq!((pending(&chain, 1), pending(&chain, 2)), (None, None));
     // Claim and place: the clone refuses `claimToAmendRest`, the flip's first call.
     let chain = filled(8 | 1);
     assert_eq!(
         flip_on(&chain, 1, &call(0, 0)).1,
-        Err(FlipRevert::NotOperator)
+        Err(FlipRevert::NotOperator(CannotAct::Action))
     );
     assert_eq!((pending(&chain, 1), pending(&chain, 2)), (None, None));
     // With place: the ask amended to 1,000,000 + 2,000,000, the bid placed at quoteDown(1,000,000, 2) = 2,000,000 at
@@ -288,7 +290,7 @@ fn an_ask_is_amended_at_its_size_to_pay_its_fills() {
     let chain = hosted_with_a_coarse_ask(8 | 1);
     assert_eq!(
         flip_on(&chain, 1, &call(0, 0)).1,
-        Err(FlipRevert::NotOperator)
+        Err(FlipRevert::NotOperator(CannotAct::Action))
     );
     // With amend: the ask kept at 199,999,999 units of 10^7, its fill paid; the bid placed at quoteDown(10^7, 2) =
     // 2 × 10^7 at P = 1 in position 1, which its claim emptied.
@@ -413,7 +415,7 @@ fn a_pair_of_an_older_version_moves_into_the_current_one() {
     // The cancels need cancel: claim, amend and place are not enough; the view is as it was.
     let chain = moving(8 | 2 | 1);
     let (view, out) = flip_on(&chain, 2, &call(tag, 3));
-    assert_eq!(out, Err(FlipRevert::NotOperator));
+    assert_eq!(out, Err(FlipRevert::NotOperator(CannotAct::Action)));
     assert!(view.pool(at(1, 2)).is_some());
     assert!(!view.was_flipped(strategy(), 1));
 }
@@ -454,7 +456,7 @@ fn a_flip_that_reverts_part_way_leaves_the_view_as_it_was() {
     let c = view.config_word(v(2)).unwrap();
     let now = chain.state.book().cursor().time;
     let out = flip(&mut view, c, &call(tag, 3), now);
-    assert_eq!(out, Err(FlipRevert::NotOperator));
+    assert_eq!(out, Err(FlipRevert::NotOperator(CannotAct::Action)));
     assert_eq!(read(&view), before);
 }
 
@@ -504,14 +506,14 @@ fn a_flip_reverts_as_the_strategy_and_the_clone_do() {
         .block_from(&[vec![by(clone(), paused_set(true))]])
         .unwrap();
     let (view, out) = flip_on(&paused, 1, &call(0, 0));
-    assert_eq!(out, Err(FlipRevert::NotOperator));
+    assert_eq!(out, Err(FlipRevert::NotOperator(CannotAct::Paused)));
     assert_eq!(view.pool_unclaimed(at(1, 2)), u(1_000_000));
     // The fill in block 104: now = T0 + 12 × (104 − 99).
     let expiring = filled(policy_set(true, 0), T0 + 60);
     assert_eq!(expiring.state.book().cursor().time, T0 + 60);
     assert_eq!(
         flip_on(&expiring, 1, &call(0, 0)).1,
-        Err(FlipRevert::NotOperator)
+        Err(FlipRevert::NotOperator(CannotAct::Expired))
     );
 }
 
@@ -540,4 +542,103 @@ fn a_flip_with_nothing_to_grow_changes_nothing() {
         Some((clone(), true, P15, 2_000_000))
     );
     assert_eq!(view.pool_unclaimed(at(1, 2)), u(1));
+}
+
+/// `amendPair` on a view of `chain`: pair 1's legs given `bid` and `ask` (tick, amount), with `probes`.
+fn amend_on<'a>(
+    chain: &'a Chain,
+    bid: (u32, u64),
+    ask: (u32, u64),
+    probes: u8,
+) -> (Overlay<'a>, Result<(LegAfter, LegAfter), FlipRevert>) {
+    let mut view = Overlay::new(&chain.state);
+    let pair = *chain.state.book().flip_pair((strategy(), 1)).unwrap();
+    let call = AmendPair {
+        c: view.config_word(v(1)).unwrap(),
+        pair_id: 1,
+        bid_tick: Tick(bid.0),
+        bid_amount: u(bid.1),
+        ask_tick: Tick(ask.0),
+        ask_amount: u(ask.1),
+        flags: probes << PROBE_SHIFT,
+    };
+    let now = chain.state.book().cursor().time;
+    let out = amend_pair(&mut view, &pair, &call, now);
+    (view, out)
+}
+
+fn leg(pos: u32, tick: u32, open: u64) -> LegAfter {
+    LegAfter {
+        pos: Pos(pos),
+        tick: Tick(tick),
+        open: u(open),
+    }
+}
+
+/// Spec: BROKER_HOSTING "FlipStrategy" (FlipStrategy `amendPair`: `_flipPair` with a minimum of 0, then `_amendLeg` for
+/// the bid, then the ask: 0 keeps what a leg rests, and a leg already at its tick with its amount is not touched);
+/// TRANSACTIONS 3 ("Amending a leg")
+#[test]
+fn an_amend_flips_first_and_then_rests_each_leg() {
+    // 10,000 of the bid sold, below a minimum of 800,000: `flip` leaves it, `amendPair` flips it.
+    let mut chain = hosted_with(800_000, ALL, [(P1, 2_000_000, 1), (P2, 2_000_000, 2)]);
+    sell_bid(&mut chain, 1, 10_000);
+    let (_, flipped) = flip_on(&chain, 1, &call(0, 0));
+    assert_eq!(flipped.unwrap().grown, vec![]);
+    let (view, out) = amend_on(&chain, (P1, 0), (P15, 3_000_000), 0);
+    assert_eq!(out, Ok((leg(1, P1, 1_990_000), leg(2, P15, 3_000_000))));
+    assert_eq!(
+        order_at(&view, at(1, 2)),
+        Some((clone(), false, P15, 3_000_000))
+    );
+    assert_eq!(
+        order_at(&view, at(1, 1)),
+        Some((clone(), true, P1, 1_990_000))
+    );
+    assert_eq!(view.pool_unclaimed(at(1, 1)), U256::ZERO);
+    // 0 for both legs at their own ticks is the flip alone, 10,000 base for the ask.
+    let (_, out) = amend_on(&chain, (P1, 0), (P2, 0), 0);
+    assert_eq!(out, Ok((leg(1, P1, 1_990_000), leg(2, P2, 2_010_000))));
+    // 0 with another tick moves what rests there.
+    let (_, out) = amend_on(&chain, (P1, 0), (P15, 0), 0);
+    assert_eq!(out, Ok((leg(1, P1, 1_990_000), leg(2, P15, 2_010_000))));
+    // Another amount alone is a change too.
+    let (view, out) = amend_on(&chain, (P1, 0), (P2, 3_000_000), 0);
+    assert_eq!(out, Ok((leg(1, P1, 1_990_000), leg(2, P2, 3_000_000))));
+    assert_eq!(
+        order_at(&view, at(1, 2)),
+        Some((clone(), false, P2, 3_000_000))
+    );
+}
+
+/// Spec: BROKER_HOSTING "FlipStrategy" (FlipStrategy `_amendLeg`: an empty leg is placed by `_placeAt`, past a busy
+/// position within its probes, never into the other leg's), "Operators" (amend for a leg that rests, place for an empty
+/// one)
+#[test]
+fn an_amend_places_an_empty_leg_and_calls_only_the_actions_it_needs() {
+    let bid_only = [(P1, 2_000_000, 1), (P2, 0, 2)];
+    // Amend moves the bid, and place alone rests the empty ask; neither does the other's part.
+    let amend = hosted_with(0, 2, bid_only);
+    let place_only = hosted_with(0, 1, bid_only);
+    let not_allowed = Err(FlipRevert::NotOperator(CannotAct::Action));
+    let (_, out) = amend_on(&amend, (P1 - 1, 0), (P2, 0), 0);
+    assert_eq!(out, Ok((leg(1, P1 - 1, 2_000_000), leg(2, P2, 0))));
+    assert_eq!(amend_on(&amend, (P1, 0), (P2, 1_000_000), 0).1, not_allowed);
+    let (_, out) = amend_on(&place_only, (P1, 0), (P2, 1_000_000), 0);
+    assert_eq!(out, Ok((leg(1, P1, 2_000_000), leg(2, P2, 1_000_000))));
+    for bid in [(P1 - 1, 0), (P1, 2_000_001)] {
+        assert_eq!(amend_on(&place_only, bid, (P2, 0), 0).1, not_allowed);
+    }
+    // A leg already at its tick with its amount needs neither.
+    let (_, out) = amend_on(&place_only, (P1, 2_000_000), (P2, 0), 0);
+    assert_eq!(out, Ok((leg(1, P1, 2_000_000), leg(2, P2, 0))));
+    // Another order in the ask's position: past it with a probe, not without.
+    let mut busy = hosted_with(0, ALL, bid_only);
+    place(&mut busy, bob(), P15, false, 1_000, 2);
+    assert_eq!(
+        amend_on(&busy, (P1, 0), (P2, 1_000_000), 0).1,
+        Err(FlipRevert::SlotBusy)
+    );
+    let (_, out) = amend_on(&busy, (P1, 0), (P2, 1_000_000), 1);
+    assert_eq!(out, Ok((leg(1, P1, 2_000_000), leg(3, P2, 1_000_000))));
 }

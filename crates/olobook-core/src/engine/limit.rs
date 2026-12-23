@@ -22,6 +22,7 @@ use crate::protocol::ids::{MarketId, Tick};
 use crate::protocol::intent::Fixed;
 use crate::protocol::params::{PlaceParams, RestParams};
 use crate::protocol::take_list::TakeList;
+use crate::state::types::Market;
 
 /// A limit order to build.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -105,6 +106,21 @@ pub fn crosses(
                 o.order.tick >= limit
             }
         })
+}
+
+/// Refuses an order that an amend or a ladder would rest and the book would not (OLO_INDEXING 1.2, 3; TRANSACTIONS 3,
+/// "What an amend or a ladder rests"): one at a tick that is no maker tick of `market`
+/// ([`TakeRefusal::TickOutOfRange`]), then one whose `amount`, as `toUnits` stores it, is worth less than minQuote
+/// there, as an amount of 0 always is ([`EngineError::BelowMinQuote`]). An amend that keeps an order worth less as it is
+/// is refused too, though the book takes it when it has fills to pay.
+pub(super) fn check_rests(market: &Market, tick: Tick, amount: U256) -> Result<(), EngineError> {
+    if !is_maker_tick(tick, market.spacing) {
+        return Err(TakeRefusal::TickOutOfRange.into());
+    }
+    if !meets_min_quote(Stored::of(amount)?.amount()?, tick, market.min_quote)? {
+        return Err(EngineError::BelowMinQuote);
+    }
+    Ok(())
 }
 
 /// A limit order's plan: refused off the maker grid, below minQuote, a LIMIT_MAKER that crosses

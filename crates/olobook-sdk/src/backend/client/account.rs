@@ -89,8 +89,8 @@ impl BackendSource {
     }
 
     /// `GET order` (BACKEND_API 4.3): one of the wallet's orders of `market`, and the block it was read at. One it does
-    /// not find is `404 -2013`; a `version` the market does not have, an `orderId` of another market and a `maker` that
-    /// is another account are `400 -1100`.
+    /// not find is `404 -2013`; a `version` the market does not have, an `orderId` whose tag is none of the market's
+    /// versions' and a `maker` that is another account are `400 -1100`.
     pub async fn order(
         &self,
         who: Address,

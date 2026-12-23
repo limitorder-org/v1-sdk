@@ -18,9 +18,10 @@
 //! approval first if the wallet needs one) and cancelled right after, back to the wallet.
 //!
 //! Environment: `OLO_BOOK` and `OLO_ROUTER` (required: the chain's book and router), `OLO_BROKER_FACTORY` (its Broker
-//! factory, optional), `OLO_WETH_ID` (the book's id of the router's WETH, optional), `RPC_URL` (required: the chain's JSON-RPC, which the checks read), `OLO_API` (default
-//! `https://api.limitorder.org`), `OLO_CHAIN` (1, 56, 4663 or 8453; default 1), `OLO_MARKET` (a market id; default the
-//! first default market), `PRIVATE_KEY` (with `--send` only).
+//! factory, optional), `OLO_FLIP_FACTORY` (its FlipStrategyFactory, optional here: an amend through a Broker clone
+//! needs it), `OLO_WETH_ID` (the book's id of the router's WETH, optional), `RPC_URL` (required: the chain's JSON-RPC,
+//! which the checks read), `OLO_API` (default `https://api.limitorder.org`), `OLO_CHAIN` (1, 56, 4663 or 8453; default
+//! 1), `OLO_MARKET` (a market id; default the first default market), `PRIVATE_KEY` (with `--send` only).
 
 #![expect(clippy::print_stdout, reason = "an example prints what it does")]
 
@@ -60,8 +61,9 @@ async fn main() -> Result<(), Error> {
     run(api, rpc, config, market, orders::sender()?).await
 }
 
-/// The SDK's configuration of `chain` (TRANSACTIONS 5): its book, router and Broker factory from `OLO_BOOK`,
-/// `OLO_ROUTER` and `OLO_BROKER_FACTORY` as `var` reads them, the first two required, and WETH's id from `OLO_WETH_ID`.
+/// The SDK's configuration of `chain` (TRANSACTIONS 5): its book, router, Broker factory and FlipStrategyFactory from
+/// `OLO_BOOK`, `OLO_ROUTER`, `OLO_BROKER_FACTORY` and `OLO_FLIP_FACTORY` as `var` reads them, the first two required, and
+/// WETH's id from `OLO_WETH_ID`.
 pub(crate) fn contracts(
     chain: u64,
     var: impl Fn(&str) -> Option<String>,
@@ -79,6 +81,7 @@ pub(crate) fn contracts(
         book: address("OLO_BOOK")?.ok_or_else(|| missing("OLO_BOOK"))?,
         router: address("OLO_ROUTER")?.ok_or_else(|| missing("OLO_ROUTER"))?,
         broker_factory: address("OLO_BROKER_FACTORY")?,
+        flip_factory: address("OLO_FLIP_FACTORY")?,
         weth: var("OLO_WETH_ID")
             .map(|id| id.parse().map(TokenId))
             .transpose()?,

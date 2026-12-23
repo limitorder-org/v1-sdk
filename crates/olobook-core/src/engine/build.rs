@@ -78,6 +78,9 @@ pub enum BuildError {
     /// Nothing to cancel, amend or claim (-2011).
     #[error("nothing to do")]
     NothingToDo,
+    /// An amend of a Flip to Make leg that its strategy would not make (-1100; TRANSACTIONS 3, "Amending a leg").
+    #[error(transparent)]
+    Leg(#[from] LegRefusal),
     /// The engine's refusal.
     #[error(transparent)]
     Engine(#[from] EngineError),
@@ -109,12 +112,13 @@ pub struct Need {
 }
 
 /// A build: the main call, where it goes, its value, its need, what is enforced, and what the build read at its view,
-/// which the chain may have left by inclusion (BACKEND_API 3.6, `estimated`, `crosses`, `expectedOrder`).
+/// which the chain may have left by inclusion (BACKEND_API 3.6, `estimated`, `crosses`, `expectedOrder`,
+/// `expectedPair`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Build {
     /// The call.
     pub main: Call,
-    /// Its target: the book, the router or the clone.
+    /// Its target: the book, the router, the clone, or the clone's FlipStrategy for an amend of a Flip to Make leg.
     pub to: Address,
     /// Its value: 0, or a native swap's amountIn.
     pub value: U256,
@@ -131,6 +135,9 @@ pub struct Build {
     /// The order a place would make at the view, in the market's current version at the position picked (not a
     /// promise); none for any other build.
     pub expected_order: Option<OrderRef>,
+    /// The pair of an amended Flip to Make leg as the call would leave it at the view (not a promise); none for any
+    /// other build.
+    pub expected_pair: Option<ExpectedPair>,
 }
 
 fn unenforceable(constraint: &'static str) -> BuildError {
@@ -163,15 +170,18 @@ fn mismatch(m: Mismatch) -> BuildError {
     }
 }
 
-/// What an entry's plan builds: the main call, its target and value, what it reads at the view (as [`Build`] has it),
-/// and for an amend of a pool order the order's side, which its params do not carry.
+/// What an entry's plan builds: the main call, its target and value, who pulls what it pays from the wallet, what it
+/// reads at the view (as [`Build`] has it), and for an amend of a pool order the order's side, which its params do not
+/// carry.
 pub(crate) struct Planned {
     pub(crate) main: Call,
     pub(crate) to: Address,
     pub(crate) value: U256,
+    spender: Address,
     pub(crate) estimated: Option<EstimatedTake>,
     crosses: Option<bool>,
     expected_order: Option<OrderRef>,
+    expected_pair: Option<ExpectedPair>,
     order_side: Option<bool>,
 }
 
@@ -181,9 +191,11 @@ impl Planned {
             main,
             to,
             value: U256::ZERO,
+            spender: to,
             estimated: None,
             crosses: None,
             expected_order: None,
+            expected_pair: None,
             order_side: None,
         }
     }
@@ -264,7 +276,7 @@ fn made(
         Underived::Form(_) | Underived::Side => BuildError::Illegal(Illegal { parameter: "type" }),
     })?;
     enforce::compare(reads, bounds, &held).map_err(mismatch)?;
-    let needs = needs(view, intent, planned.to, held.spend)?;
+    let needs = needs(view, intent, planned.spender, held.spend)?;
     Ok(Build {
         main: planned.main,
         to: planned.to,
@@ -274,6 +286,7 @@ fn made(
         estimated: planned.estimated,
         crosses: planned.crosses,
         expected_order: planned.expected_order,
+        expected_pair: planned.expected_pair,
     })
 }
 
@@ -337,7 +350,8 @@ fn plan(
 }
 
 /// The approvals a build needs (TRANSACTIONS 4): for each token the main pulls from the wallet, all it can spend of
-/// it, to the main's target; none when it does not pull.
+/// it, to `spender`, the contract that pulls it: the main's target, or the clone for its strategy's `amendPair`; none
+/// when it does not pull.
 fn needs(
     view: &Overlay<'_>,
     intent: &Intent,
@@ -461,8 +475,10 @@ fn book_take(
 
 mod account;
 mod maker;
+mod pair;
 pub(crate) mod router;
 use maker::{amend, ladder, limit_order, maker_call, settle};
+pub use pair::{ExpectedLeg, ExpectedPair, LegRefusal};
 
 #[cfg(test)]
 mod tests;

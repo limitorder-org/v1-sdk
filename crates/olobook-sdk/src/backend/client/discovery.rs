@@ -1,12 +1,12 @@
-//! Discovering a chain's contracts (BACKEND_API 1.1: `/v1/info` lists each chain's router, Broker factory and WETH "for
-//! an SDK's own configuration"; TRANSACTIONS 5: the checks before signing hold every build to the addresses the caller
-//! configured, never to that answer). What the backend lists is checked on the caller's own node: the chain, the
-//! book's code, that the router and the Broker factory each serve the book (their `book()`), and that the router's WETH
-//! is the book's token of the id listed. The checks catch a misconfigured backend, a wrong chain or a stale answer;
-//! a dishonest backend can list a router of its own that names the real book, so the caller compares what is found
-//! with the published addresses before it writes them into its own configuration, and builds its `ChainConfig` from
-//! that configuration. There is deliberately no conversion of a discovery into a `ChainConfig`: pinning is the
-//! caller's step.
+//! Discovering a chain's contracts (BACKEND_API 1.1: `/v1/info` lists each chain's router, Broker factory,
+//! FlipStrategyFactory and WETH "for an SDK's own configuration"; TRANSACTIONS 5: the checks before signing hold every
+//! build to the addresses the caller configured, never to that answer). What the backend lists is checked on the
+//! caller's own node: the chain, the book's code, that the router and the two factories each serve the book (their
+//! `book()`), and that the router's WETH is the book's token of the id listed. The checks catch a misconfigured
+//! backend, a wrong chain or a stale answer; a dishonest backend can list a router of its own that names the real book,
+//! so the caller compares what is found with the published addresses before it writes them into its own configuration,
+//! and builds its `ChainConfig` from that configuration. There is deliberately no conversion of a discovery into a
+//! `ChainConfig`: pinning is the caller's step.
 
 use alloy_primitives::Address;
 use olobook_core::protocol::ids::TokenId;
@@ -28,6 +28,8 @@ pub struct DiscoveredContracts {
     pub router: Option<Address>,
     /// The Broker factory, where the deployment has one.
     pub broker_factory: Option<Address>,
+    /// The FlipStrategyFactory, where the deployment has one and the API lists it.
+    pub flip_factory: Option<Address>,
     /// The router's WETH and the book's id of it, once the book has registered it.
     pub weth: Option<(Address, TokenId)>,
 }
@@ -68,6 +70,13 @@ impl BackendSource {
                 "the Broker factory serves another book",
             ));
         }
+        if let Some(factory) = chain.flip_factory
+            && rpc.book_of(factory, at).await? != chain.book
+        {
+            return Err(SdkError::MissingFact(
+                "the FlipStrategyFactory serves another book",
+            ));
+        }
         let weth = match (chain.weth, chain.router) {
             (None, _) => None,
             (Some(_), None) => return Err(SdkError::MissingFact("a WETH without a router")),
@@ -87,6 +96,7 @@ impl BackendSource {
             book: chain.book,
             router: chain.router,
             broker_factory: chain.broker_factory,
+            flip_factory: chain.flip_factory,
             weth,
         })
     }

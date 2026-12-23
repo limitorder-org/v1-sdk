@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "OloBook API",
-    "version": "0.10.0",
+    "version": "0.12.0",
     "summary": "Trade on the OloBook order book over HTTP.",
     "description": "OloBook's hosted trading API: market data, quotes, unsigned transaction builds, orders, account reads and a WebSocket,\nover the OloBook order book on several chains. It follows Binance spot's shape where the chain allows.\n\n**Chains.** Every chain's paths are under `/v1/{chain}/`, `{chain}` the chain id (or `chainId:book`); `GET /v1/info`\nlists them.\n\n**Values.** Token amounts are decimal strings of the token's smallest unit (wei). Prices are decimal strings of whole\nquote tokens per whole base token, with exactly 18 places. Addresses and hashes are lowercase `0x` hex. Times are unix\nmilliseconds, block numbers JSON numbers. The native token, where a field may name it, is\n`0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee`.\n\n**Views.** An answer carries the `view` it was read from, or `asOfBlock` for rows read at a block. Every request may\ncarry `minBlock` to refuse an older view.\n\n**Errors.** `{ code, msg, details }`, as Binance's. A method a path does not take answers `405` (`-1020`). An unknown\nor repeated query parameter or body field is refused.\n\n**Limits.** No API key: rate limits are per source IP, stricter on builds. A request body is at most 16 KiB.\n\n**Builds.** The backend never sends or signs a transaction. A build answers unsigned transactions; a client checks them\nagainst the bounds its user confirmed, then signs and sends them itself.\n\n**Versions.** `v1` is not final: a release may add, change or remove an endpoint, a parameter or a field. A client\nMUST accept a field and an enumeration value it does not know."
   },
@@ -15,7 +15,7 @@
     { "name": "Orders and history", "description": "A wallet's orders, trades and history." },
     { "name": "Account", "description": "Balances, Broker clones and rebates." },
     { "name": "WebSocket", "description": "Live streams." },
-    { "name": "Alerts", "description": "Telegram fill alerts." }
+    { "name": "Alerts", "description": "The OloBook app's Telegram alerts of a wallet's fills and flips. For a program, `@user` streams a wallet's fills." }
   ],
   "paths": {
     "/v1/ready": {
@@ -668,7 +668,7 @@
           {
             "name": "tokens",
             "in": "query",
-            "description": "The rows of these tokens alone, separated by commas. One that is neither a market's nor one the wallet holds or has orders in is refused.",
+            "description": "The rows of these tokens alone, separated by commas. One that is neither a market's nor one in which the wallet or a Broker clone of it has a book account, or an order that is open or has fills to claim, is refused.",
             "schema": {
               "type": "array",
               "items": { "$ref": "#/components/schemas/RequestAddress" },
@@ -1356,7 +1356,7 @@
         "operationId": "buildAmend",
         "tags": ["Trading"],
         "summary": "Build an amend",
-        "description": "The unsigned transactions that change a resting order.",
+        "description": "The unsigned transactions that change a resting order. A leg of a Flip to Make pair is amended in its pair, by `amendPair` on its Broker clone's FlipStrategy: the pair's unclaimed fills flip first, then the order rests `quantity`, what they add to it counted.",
         "parameters": [{"$ref": "#/components/parameters/chain"}, {"$ref": "#/components/parameters/minBlock"}],
         "requestBody": {
           "required": true,
@@ -1806,7 +1806,7 @@
         "operationId": "getAlertsLink",
         "tags": ["Alerts"],
         "summary": "Telegram link",
-        "description": "Whether a key is linked to a Telegram chat for fill alerts, and the bot to link it with. `minBlock` is accepted and ignored: this request reads no chain state.",
+        "description": "The OloBook app asks it to show whether a wallet's Telegram alerts are on: whether a key is linked to a chat, and the bot to link it with. `minBlock` is accepted and ignored: this request reads no chain state.",
         "parameters": [{"$ref": "#/components/parameters/minBlock"}],
         "requestBody": {
           "required": true,
@@ -1845,7 +1845,7 @@
         "operationId": "unlinkAlerts",
         "tags": ["Alerts"],
         "summary": "Unlink Telegram",
-        "description": "Removes the link of a key; a key with no link answers the same. `minBlock` is accepted and ignored.",
+        "description": "The OloBook app asks it to turn a wallet's Telegram alerts off: it removes the link of a key. A key with no link answers the same. `minBlock` is accepted and ignored.",
         "parameters": [{"$ref": "#/components/parameters/minBlock"}],
         "requestBody": {
           "required": true,
@@ -1946,7 +1946,7 @@
         "type": "string",
         "pattern": "^0x[0-9a-f]{64}$",
         "examples": ["0x0001000c80000000000000000000000000000000000000000000000000000007"],
-        "description": "A pool order's id, `pos | tag << 206`, as `0x` and 64 lowercase hex digits: the same in an answer, a body and a query. A request's in any other form is refused. It does not say its market, which a request names beside it."
+        "description": "A pool order's id, `pos | tag << 206`, as `0x` and 64 lowercase hex digits: the same in an answer, a body and a query. A request's in any other form is refused. It does not say its market, which a request names beside it: two markets can have equal ids, so keep an order's `marketId` with its id."
       },
       "Time": { "type": "integer", "minimum": 0, "format": "int64", "description": "Unix time in milliseconds." },
       "BlockNumber": { "type": "integer", "minimum": 0, "format": "int64", "description": "A block number." },
@@ -1958,7 +1958,7 @@
         "maximum": 65535,
         "description": "A version of a market: its fee and maker share for life. A new version is made when they change."
       },
-      "Tick": { "type": "integer", "minimum": 0, "description": "A price tick of the book." },
+      "Tick": { "type": "integer", "minimum": 0, "maximum": 66599999, "description": "A price tick of the book." },
       "Side": { "type": "string", "enum": ["BUY", "SELL"], "description": "The side of an order or a take." },
       "Kind": {
         "type": "string",
@@ -2023,7 +2023,7 @@
       },
       "ApiError": {
         "type": "object",
-        "description": "An error, in Binance's form. A `500` or a `503` says nothing of its cause.",
+        "description": "An error, in Binance's form. A `503` names its cause in `details.reason`; a `500` names none.",
         "required": ["code", "msg", "details"],
         "properties": {
           "code": {
@@ -2049,7 +2049,7 @@
                 "description": "The bound the request does not read or the chain would not hold."
               },
               "syncedBlock": { "$ref": "#/components/schemas/BlockNumber", "description": "The view's block." },
-              "reason": { "type": "string", "description": "Which thing is unavailable, in words." },
+              "reason": { "type": "string", "description": "A `503`'s cause: which thing is unavailable, in words." },
               "maxAmountIn": {
                 "anyOf": [{"$ref": "#/components/schemas/Amount"}, {"type": "null"}],
                 "description": "A swap's `-2020`: an `amountIn` whose swap at that view is not refused; `\"0\"` when no market has an order; null when a few tries find none."
@@ -2071,7 +2071,7 @@
       "ChainInfo": {
         "type": "object",
         "description": "A chain served, with the contracts its deployment follows. They are for a client's own configuration, written once and checked against the published addresses: a client's checks before signing hold a build to the addresses it configured, never to this answer.",
-        "required": ["chainId", "book", "path", "generation", "reducerVersion", "router", "brokerFactory", "weth"],
+        "required": ["chainId", "book", "path", "generation", "reducerVersion", "router", "brokerFactory", "flipFactory", "weth"],
         "properties": {
           "chainId": { "type": "integer", "minimum": 1, "description": "The chain id." },
           "book": { "$ref": "#/components/schemas/Address", "description": "The book served on the chain." },
@@ -2097,6 +2097,10 @@
           "brokerFactory": {
             "anyOf": [{"$ref": "#/components/schemas/Address"}, {"type": "null"}],
             "description": "The Broker factory; null until the state is loaded, and where the deployment has none."
+          },
+          "flipFactory": {
+            "anyOf": [{"$ref": "#/components/schemas/Address"}, {"type": "null"}],
+            "description": "The FlipStrategyFactory; null until the state is loaded, and where the deployment has none."
           },
           "weth": {
             "anyOf": [{"$ref": "#/components/schemas/Weth"}, {"type": "null"}],
@@ -2151,13 +2155,15 @@
           "tokenId": { "$ref": "#/components/schemas/TokenId" },
           "symbol": {
             "type": ["string", "null"],
-            "description": "As the token reported it at its registration; null when unreadable."
+            "description": "As the token reported it; null when unreadable or not read yet. One not read yet can come with a later block; once read it does not change."
           },
-          "name": {
-            "type": ["string", "null"],
-            "description": "As the token reported it at its registration; null when unreadable."
-          },
-          "decimals": { "type": ["integer", "null"], "minimum": 0, "maximum": 255, "description": "Null when unknown." }
+          "name": { "type": ["string", "null"], "description": "As the token reported it; null as `symbol` is." },
+          "decimals": {
+            "type": ["integer", "null"],
+            "minimum": 0,
+            "maximum": 255,
+            "description": "As the token reported them; null as `symbol` is."
+          }
         }
       },
       "MarketVersion": {
@@ -2220,7 +2226,7 @@
           "symbol": {
             "type": "string",
             "examples": ["WETH-USDC"],
-            "description": "`BASE-QUOTE`, from the tokens' symbols in upper case; two tokens of one symbol are each written `SYMBOL.0xabcd` with the first two bytes of their address, and a token without a symbol by its address. A symbol is a name for people, not an identity."
+            "description": "`BASE-QUOTE`, from the tokens' symbols in upper case; two tokens of one symbol are each written `SYMBOL.0xabcd` with the first two bytes of their address, and a token whose symbol is null by its address. It can change, when a token's symbol is read after the listing or a later token has the same one: keep a market by its `marketId`. A symbol is a name for people, not an identity."
           },
           "default": {
             "type": "boolean",
@@ -2738,7 +2744,7 @@
           "tick": { "$ref": "#/components/schemas/Tick", "description": "Its current tick." },
           "origQty": {
             "anyOf": [{"$ref": "#/components/schemas/Amount"}, {"type": "null"}],
-            "description": "The filled total and the amount it holds open (just before it closed, once closed), base wei, so `origQty - executedQty` still rests. Null for a closed order whose closing is older than the history kept."
+            "description": "The filled total and the amount it holds open (just before it closed, once closed), base wei, so `origQty - executedQty` still rests. An amend sets what rests, not this total. The book keeps the first 9 or 10 significant digits of a resting amount of 2^30 or more, so this can be a little below the `quantity` sent. Null for a closed order whose closing is older than the history kept."
           },
           "executedQty": { "$ref": "#/components/schemas/Amount", "description": "The filled total, base wei." },
           "status": {
@@ -2763,7 +2769,7 @@
           },
           "orderListId": {
             "type": ["string", "null"],
-            "description": "A live Flip to Make pair's leg's pair, `<clone>:<pairId>`; null for any other order."
+            "description": "The Flip to Make pair the order was placed for, `<clone>:<pairId>`, whether the order is open or closed and the pair live or not; null for any other order. Which orders are the legs of a live pair now is what `openOrderList` answers."
           }
         }
       },
@@ -2800,6 +2806,7 @@
           "time",
           "tx",
           "order",
+          "orderListId",
           "version"
         ],
         "properties": {
@@ -2818,6 +2825,10 @@
             "$ref": "#/components/schemas/OrderName",
             "required": ["pos", "slot", "index"],
             "description": "The order filled."
+          },
+          "orderListId": {
+            "type": ["string", "null"],
+            "description": "The Flip to Make pair the order was placed for, `<clone>:<pairId>`, live or not; null for an order of none."
           },
           "version": { "$ref": "#/components/schemas/Version", "description": "The version of the market the fill took." }
         }
@@ -2894,6 +2905,7 @@
           "marketId",
           "version",
           "order",
+          "orderListId",
           "side",
           "tick",
           "price",
@@ -2918,6 +2930,10 @@
             "$ref": "#/components/schemas/OrderName",
             "required": ["pos", "slot", "index"],
             "description": "The order."
+          },
+          "orderListId": {
+            "type": ["string", "null"],
+            "description": "The Flip to Make pair the order was placed for, `<clone>:<pairId>`, live or not; null for an order of none."
           },
           "side": { "$ref": "#/components/schemas/Side" },
           "tick": { "$ref": "#/components/schemas/Tick" },
@@ -2944,6 +2960,7 @@
           "marketId",
           "version",
           "order",
+          "orderListId",
           "side",
           "tick",
           "price",
@@ -2968,6 +2985,10 @@
             "$ref": "#/components/schemas/OrderName",
             "required": ["pos", "slot", "index"],
             "description": "The order."
+          },
+          "orderListId": {
+            "type": ["string", "null"],
+            "description": "The Flip to Make pair the order was placed for, `<clone>:<pairId>`, live or not; null for an order of none."
           },
           "side": { "$ref": "#/components/schemas/Side" },
           "tick": { "$ref": "#/components/schemas/Tick" },
@@ -2994,6 +3015,7 @@
           "marketId",
           "version",
           "order",
+          "orderListId",
           "side",
           "tick",
           "price",
@@ -3017,6 +3039,10 @@
             "$ref": "#/components/schemas/OrderName",
             "required": ["pos", "slot", "index"],
             "description": "The order."
+          },
+          "orderListId": {
+            "type": ["string", "null"],
+            "description": "The Flip to Make pair the order was placed for, `<clone>:<pairId>`, live or not; null for an order of none."
           },
           "side": { "$ref": "#/components/schemas/Side" },
           "tick": { "$ref": "#/components/schemas/Tick" },
@@ -3535,7 +3561,7 @@
           "balances": {
             "type": "array",
             "items": { "$ref": "#/components/schemas/Balance" },
-            "description": "One per token, by token id. Without `tokens`: every token the wallet holds or has orders in, and the first 1,000 tokens of the markets. With `tokens`: those named."
+            "description": "One per token, by token id. Without `tokens`: the first 1,000 tokens of the markets, and every token in which the wallet or a Broker clone of it has a book account, at a balance of 0 too, or an order that is open or has fills to claim (both tokens of its market). A token that the wallet holds and no market trades has no row. With `tokens`: those named."
           }
         }
       },
@@ -3561,7 +3587,8 @@
           "expiry": {
             "type": "integer",
             "minimum": 0,
-            "description": "When the seat ends, unix milliseconds; at most 18446744073709551615, which a seat that never ends has. A seat ends once the block time reaches it."
+            "format": "uint64",
+            "description": "When the seat ends, unix milliseconds: an unsigned 64-bit integer, at most 18446744073709551615 (2^64 - 1), which a seat that never ends has and which neither a signed 64-bit integer nor a JavaScript number holds. A seat ends once the block time reaches it."
           },
           "actions": { "type": "integer", "minimum": 0, "description": "The seat's action bits." },
           "allMarkets": { "type": "boolean", "description": "Whether it acts in every market." },
@@ -3639,7 +3666,10 @@
             "anyOf": [{"$ref": "#/components/schemas/Amount"}, {"type": "null"}],
             "description": "Null when the history does not cover the window."
           },
-          "avgLiquidity24h": { "$ref": "#/components/schemas/Decimal" }
+          "avgLiquidity24h": {
+            "$ref": "#/components/schemas/Amount",
+            "description": "The mean value of the orders over the window, whole quote wei."
+          }
         }
       },
       "RebateCall": {
@@ -3769,8 +3799,8 @@
             "description": "Why not, or null."
           },
           "avgLiquidity24h": {
-            "$ref": "#/components/schemas/Decimal",
-            "description": "The mean value of the orders over the window, quote wei, and never less than the value of the orders that earned the rebates."
+            "$ref": "#/components/schemas/Amount",
+            "description": "The mean value of the orders over the window, whole quote wei, and never less than the value of the orders that earned the rebates."
           },
           "markets": {
             "type": "array",
@@ -3912,7 +3942,7 @@
       "Build": {
         "type": "object",
         "description": "An unsigned build. Check its transactions against the bounds the user confirmed before signing.",
-        "required": ["view", "transactions", "batch", "enforced", "estimated", "crosses", "expectedOrder", "simulation"],
+        "required": ["view", "transactions", "batch", "enforced", "estimated", "crosses", "expectedOrder", "expectedPair", "simulation"],
         "properties": {
           "view": { "$ref": "#/components/schemas/View" },
           "transactions": {
@@ -3934,7 +3964,25 @@
             "anyOf": [{"$ref": "#/components/schemas/OrderName"}, {"type": "null"}],
             "description": "For a place, the order it would make at the view: the market's current version and the position picked, neither a promise; null otherwise."
           },
+          "expectedPair": {
+            "anyOf": [{"$ref": "#/components/schemas/ExpectedPair"}, {"type": "null"}],
+            "description": "For an amend of a Flip to Make leg, its pair as `main` would leave it at the view, not a promise; null otherwise."
+          },
           "simulation": { "$ref": "#/components/schemas/Simulation" }
+        }
+      },
+      "ExpectedPair": {
+        "type": "object",
+        "description": "A Flip to Make pair as an amend of one of its legs would leave it at the view.",
+        "required": ["orderListId", "bidTick", "bidPrice", "bidQty", "askTick", "askPrice", "askQty"],
+        "properties": {
+          "orderListId": { "type": "string", "description": "`<clone>:<pairId>`." },
+          "bidTick": { "$ref": "#/components/schemas/Tick" },
+          "bidPrice": { "anyOf": [{"$ref": "#/components/schemas/Price"}, {"type": "null"}] },
+          "bidQty": { "$ref": "#/components/schemas/Amount", "description": "What the bid leg would rest, base wei; `0` when empty." },
+          "askTick": { "$ref": "#/components/schemas/Tick" },
+          "askPrice": { "anyOf": [{"$ref": "#/components/schemas/Price"}, {"type": "null"}] },
+          "askQty": { "$ref": "#/components/schemas/Amount", "description": "What the ask leg would rest, base wei; `0` when empty." }
         }
       },
       "SwapBuild": {
@@ -3999,8 +4047,8 @@
           "sdkVersion": {
             "type": "string",
             "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$",
-            "examples": ["0.7.0"],
-            "description": "The version of the OloBook SDK that asks, `major.minor.patch`; one below 0.7.0 is refused. A client that is no SDK leaves it out."
+            "examples": ["0.8.0"],
+            "description": "The version of the OloBook SDK that asks, `major.minor.patch`; one below 0.8.0 is refused. A client that is no SDK leaves it out."
           },
           "side": { "$ref": "#/components/schemas/Side" },
           "type": {
@@ -4011,7 +4059,7 @@
           "timeInForce": {
             "type": ["string", "null"],
             "enum": ["GTC", "IOC", "FOK", null],
-            "description": "Without it a `MARKET` is `IOC` for an exact input and `FOK` for an exact output. An exact output is `FOK`; `IOC` and `FOK` never rest."
+            "description": "Required for a `LIMIT`. Without it a `LIMIT_MAKER` is `GTC`, the only one it takes, and a `MARKET` is `IOC` for an exact input and `FOK` for an exact output. An exact output is `FOK`; `IOC` and `FOK` never rest."
           },
           "quantity": {
             "$ref": "#/components/schemas/Amount",
@@ -4092,8 +4140,8 @@
           "sdkVersion": {
             "type": "string",
             "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$",
-            "examples": ["0.7.0"],
-            "description": "The version of the OloBook SDK that asks, `major.minor.patch`; one below 0.7.0 is refused. A client that is no SDK leaves it out."
+            "examples": ["0.8.0"],
+            "description": "The version of the OloBook SDK that asks, `major.minor.patch`; one below 0.8.0 is refused. A client that is no SDK leaves it out."
           },
           "order": {
             "$ref": "#/components/schemas/OrderName",
@@ -4102,7 +4150,10 @@
           "orderId": { "$ref": "#/components/schemas/OrderId", "description": "A pool order by its id; or `order`." },
           "tick": { "$ref": "#/components/schemas/Tick", "description": "The new price's tick; or `price`." },
           "price": { "$ref": "#/components/schemas/RequestPrice", "description": "The new price; or `tick`." },
-          "quantity": { "$ref": "#/components/schemas/Amount", "description": "The new quantity, base wei." },
+          "quantity": {
+            "$ref": "#/components/schemas/Amount",
+            "description": "What the order rests after the amend, base wei: not its total, unlike Binance's, so what has filled is not counted in it. Of an amount of 2^30 or more the book keeps the first 9 or 10 significant digits, so the order can rest a little less, and its `origQty` is what has filled and what it rests."
+          },
           "limitTick": {
             "anyOf": [{"$ref": "#/components/schemas/Tick"}, {"type": "null"}],
             "description": "This request does not read it: given, it is refused (`-1013`)."
@@ -4149,8 +4200,8 @@
           "sdkVersion": {
             "type": "string",
             "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$",
-            "examples": ["0.7.0"],
-            "description": "The version of the OloBook SDK that asks, `major.minor.patch`; one below 0.7.0 is refused. A client that is no SDK leaves it out."
+            "examples": ["0.8.0"],
+            "description": "The version of the OloBook SDK that asks, `major.minor.patch`; one below 0.8.0 is refused. A client that is no SDK leaves it out."
           },
           "order": {
             "$ref": "#/components/schemas/OrderName",
@@ -4216,8 +4267,8 @@
           "sdkVersion": {
             "type": "string",
             "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$",
-            "examples": ["0.7.0"],
-            "description": "The version of the OloBook SDK that asks, `major.minor.patch`; one below 0.7.0 is refused. A client that is no SDK leaves it out."
+            "examples": ["0.8.0"],
+            "description": "The version of the OloBook SDK that asks, `major.minor.patch`; one below 0.8.0 is refused. A client that is no SDK leaves it out."
           },
           "order": {
             "$ref": "#/components/schemas/OrderName",
@@ -4286,8 +4337,8 @@
           "sdkVersion": {
             "type": "string",
             "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$",
-            "examples": ["0.7.0"],
-            "description": "The version of the OloBook SDK that asks, `major.minor.patch`; one below 0.7.0 is refused. A client that is no SDK leaves it out."
+            "examples": ["0.8.0"],
+            "description": "The version of the OloBook SDK that asks, `major.minor.patch`; one below 0.8.0 is refused. A client that is no SDK leaves it out."
           },
           "slot": { "type": "integer", "minimum": 0, "maximum": 65535, "description": "The batch slot." },
           "orders": {
@@ -4349,8 +4400,8 @@
           "sdkVersion": {
             "type": "string",
             "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$",
-            "examples": ["0.7.0"],
-            "description": "The version of the OloBook SDK that asks, `major.minor.patch`; one below 0.7.0 is refused. A client that is no SDK leaves it out."
+            "examples": ["0.8.0"],
+            "description": "The version of the OloBook SDK that asks, `major.minor.patch`; one below 0.8.0 is refused. A client that is no SDK leaves it out."
           },
           "approval": {
             "anyOf": [{"$ref": "#/components/schemas/Approval"}, {"type": "null"}],
@@ -4402,8 +4453,8 @@
           "sdkVersion": {
             "type": "string",
             "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$",
-            "examples": ["0.7.0"],
-            "description": "The version of the OloBook SDK that asks, `major.minor.patch`; one below 0.7.0 is refused. A client that is no SDK leaves it out."
+            "examples": ["0.8.0"],
+            "description": "The version of the OloBook SDK that asks, `major.minor.patch`; one below 0.8.0 is refused. A client that is no SDK leaves it out."
           },
           "limitTick": {
             "anyOf": [{"$ref": "#/components/schemas/Tick"}, {"type": "null"}],
@@ -4496,7 +4547,7 @@
       "AlertsKey": {
         "type": "object",
         "required": ["key"],
-        "properties": { "key": {"type": "string", "description": "The key of the link, as the page made it."} }
+        "properties": { "key": {"type": "string", "description": "The key of the link: a random text that the OloBook app made for the wallet."} }
       },
       "AlertsLink": {
         "type": "object",

@@ -8,8 +8,10 @@
 //! (BACKEND_API 3.7), whose bounds no user confirmed, is not signed: its take's amount of 0 fails check 6. Simulation
 //! (9) and the confirmation's state are the SDK's. The facts the SDK reads for itself on its RPC provider are
 //! [`Facts`]: the market's K and current tag (`configOf`), its tokens' addresses (`tokenAddr`), a clone's code and
-//! owner, for an amend the order's side (`orderOf`, or the side bit of `batchOf`), for a ladder the slot's live
-//! sub-orders (`batchOf`), and an older version's tag, proved by its storage: the book keys a version's positions and
+//! owner, for an amend the order's side (`orderOf`, or the side bit of `batchOf`), for an amend of a pool order through a
+//! clone whether that order is a Flip to Make leg ([`HostingFacts`]), which alone decides that the main is the clone's
+//! strategy's `amendPair` and not the clone's `amend`, for a ladder the slot's live sub-orders (`batchOf`), and an older
+//! version's tag, proved by its storage: the book keys a version's positions and
 //! slots by its whole C (v1-core `OloSlots.orderSlot`, `batchSlot`), so a C whose `orderWord` or `batchOf` reads
 //! non-zero at the position or slot the main names ([`tag_claim`]) is that version's own. A tag no read proves is
 //! refused, and no bound or need comes from a tag the SDK did not verify. The SDK's own configuration adds the output
@@ -28,8 +30,8 @@ use std::collections::BTreeSet;
 use thiserror::Error;
 
 use crate::protocol::calls::{Call, CallError, Target, decode_call};
-use crate::protocol::ids::{MarketId, TokenId};
-use crate::protocol::intent::{ConfirmedBounds, Illegal, Intent};
+use crate::protocol::ids::{MarketId, Pos, Tick, TokenId};
+use crate::protocol::intent::{Action, ConfirmedBounds, Illegal, Intent, OrderRef};
 use crate::protocol::params::Tag;
 
 /// A transaction's role in a build response (BACKEND_API 3.6).
@@ -90,6 +92,66 @@ pub struct CloneFacts {
     pub owner: Address,
 }
 
+/// A pair of a FlipStrategy as the strategy's `pairOf(C, pairId)` gives it (TRANSACTIONS 5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PairFacts {
+    /// The pair's id: the one `legPairOf(C, pos)` gives for the amended order's position.
+    pub id: u32,
+    /// Whether it is live in C's version.
+    pub live: bool,
+    /// Its bid leg's position.
+    pub bid_pos: Pos,
+    /// Its ask leg's position.
+    pub ask_pos: Pos,
+    /// Its bid leg's tick.
+    pub bid_tick: Tick,
+    /// Its ask leg's tick.
+    pub ask_tick: Tick,
+}
+
+/// What the SDK read of a clone's FlipStrategy for an amend of a pool order through the clone (TRANSACTIONS 5), all at
+/// the market's current C: with the order's side, it tells whether the order is a Flip to Make leg (3, "Amending a leg").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HostingFacts {
+    /// The clone's strategy, `strategyOf(clone)` on the configured FlipStrategyFactory; none where the clone has none:
+    /// no order is a leg there. Without a configured factory it is not known, and these facts are not given.
+    pub strategy: Option<Address>,
+    /// The order's tick (`orderOf`).
+    pub order_tick: Tick,
+    /// The pair the order's position is bound to (`legPairOf(C, pos)`, then `pairOf(C, pairId)`); none for no pair.
+    pub pair: Option<PairFacts>,
+}
+
+/// A Flip to Make leg as the chain has it: what its amend's `amendPair` must name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Leg {
+    /// The strategy.
+    strategy: Address,
+    /// The pair.
+    pair_id: u32,
+    /// The other leg's own tick.
+    other_tick: Tick,
+}
+
+impl HostingFacts {
+    /// The leg that the live pool order at `pos`, a bid or not, is, as the strategy takes it for one (TRANSACTIONS 3,
+    /// "Amending a leg"): the pair its position is bound to is live, and names that position and the order's tick on the
+    /// order's side. None for any other order.
+    fn leg(&self, pos: Pos, is_bid: bool) -> Option<Leg> {
+        let (strategy, pair) = (self.strategy?, self.pair?);
+        let (own, other_tick) = if is_bid {
+            ((pair.bid_pos, pair.bid_tick), pair.ask_tick)
+        } else {
+            ((pair.ask_pos, pair.ask_tick), pair.bid_tick)
+        };
+        (pair.live && own == (pos, self.order_tick)).then_some(Leg {
+            strategy,
+            pair_id: pair.id,
+            other_tick,
+        })
+    }
+}
+
 /// What the SDK holds or reads for itself (TRANSACTIONS 5: "the SDK's own configuration").
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Facts {
@@ -107,6 +169,9 @@ pub struct Facts {
     pub clone: Option<CloneFacts>,
     /// For an amend, the order's side as read on chain (`orderOf`, or the side bit of `batchOf`).
     pub order_side: Option<bool>,
+    /// For an amend of a pool order through a clone, what the clone's FlipStrategy says of its position; none, and the
+    /// amend refused, when it was not read.
+    pub hosting: Option<HostingFacts>,
     /// For a ladder, the slot's sub-orders with open units in the current version, one bit an index (`batchOf`).
     pub live_mask: Option<u8>,
     /// An older version's tag the SDK proved on chain by its storage ([`tag_claim`]).
@@ -222,13 +287,32 @@ pub enum Refusal {
     Illegal(#[from] Illegal),
 }
 
-/// The main transaction's target kind (check 2): the book, the router, or the user's clone of the configured
-/// factory's implementation, owned by `from`.
+/// The Flip to Make leg an intent amends (TRANSACTIONS 5): a pool order's of the clone it goes through, by the facts the
+/// SDK read; none for every other intent and order.
+fn leg_of(intent: &Intent, facts: &Facts) -> Result<Option<Leg>, Refusal> {
+    let (Some(_), Action::Amend { order, .. }) = (intent.via, intent.action) else {
+        return Ok(None);
+    };
+    let OrderRef::Pool { pos, .. } = order else {
+        return Ok(None);
+    };
+    let is_bid = facts
+        .order_side
+        .ok_or(Refusal::Unverifiable("the order's side"))?;
+    let hosting = facts.hosting.ok_or(Refusal::Unverifiable(
+        "whether the order is a Flip to Make leg",
+    ))?;
+    Ok(hosting.leg(pos, is_bid))
+}
+
+/// The main transaction's target kind (check 2): the book, the router, the user's clone of the configured factory's
+/// implementation, owned by `from`, or for an amend of a Flip to Make leg alone, `leg`, that clone's FlipStrategy.
 fn target_of(
     index: usize,
     tx: &UnsignedTx,
     intent: &Intent,
     facts: &Facts,
+    leg: Option<Leg>,
 ) -> Result<Target, Refusal> {
     if tx.to == facts.book {
         return Ok(Target::Book);
@@ -236,15 +320,30 @@ fn target_of(
     if tx.to == facts.router {
         return Ok(Target::Router);
     }
+    // The clone is held to the same whether it is called or its strategy is, for which it pulls.
     match (intent.via, facts.clone) {
-        (Some(via), Some(clone)) if tx.to == via && clone.address == via => {
-            if clone.factory_clone && clone.owner == intent.from {
+        (Some(via), Some(clone))
+            if clone.address == via && clone.factory_clone && clone.owner == intent.from =>
+        {
+            if tx.to == via {
                 Ok(Target::Broker)
+            } else if leg.is_some_and(|leg| tx.to == leg.strategy) {
+                Ok(Target::Strategy)
             } else {
                 Err(Refusal::Target { index })
             }
         }
         _ => Err(Refusal::Target { index }),
+    }
+}
+
+/// Who pulls what a main call pays from the wallet, and so the spender of its approvals (TRANSACTIONS 4): the main's
+/// target, but the clone for its strategy's `amendPair`.
+fn spender_of(intent: &Intent, main: &UnsignedTx, call: &Call) -> Address {
+    match (call, intent.via) {
+        (Call::Strategy(_), Some(clone)) => clone,
+        (Call::Strategy(_), None)
+        | (Call::Book(_) | Call::Router(_) | Call::Broker(_) | Call::Approve { .. }, _) => main.to,
     }
 }
 
@@ -267,12 +366,13 @@ pub fn verify_response(
     // The shape holds a main: at least one transaction.
     let main_index = txs.len().saturating_sub(1);
     let main = txs.last().ok_or(Refusal::Shape("no main"))?;
-    let target = target_of(main_index, main, intent, facts)?;
+    let leg = leg_of(intent, facts)?;
+    let target = target_of(main_index, main, intent, facts, leg)?;
     let call = decode_call(target, &main.data).map_err(|error| Refusal::Decode {
         index: main_index,
         error,
     })?;
-    let checked = checks::main(intent, bounds, facts, main, &call)?;
+    let checked = checks::main(intent, bounds, facts, (main, leg), &call)?;
     if main.value != checked.value {
         return Err(Refusal::Value { index: main_index });
     }
@@ -281,7 +381,7 @@ pub fn verify_response(
         .iter()
         .map(|(token, amount)| Need {
             token: *token,
-            spender: main.to,
+            spender: spender_of(intent, main, &call),
             amount: *amount,
         })
         .collect();

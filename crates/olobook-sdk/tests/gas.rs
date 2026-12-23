@@ -99,6 +99,7 @@ fn client(
         book: meta.book,
         router: meta.config.router.unwrap(),
         broker_factory: None,
+        flip_factory: None,
         weth,
         fee_on_transfer: BTreeSet::new(),
     };

@@ -27,7 +27,7 @@ mod take;
 
 pub use account::{Account, AccountPart, Allowances, Anchored, Balance};
 pub use brokers::{Broker, BrokerPage, Brokers, Delegate, FlipStrategy};
-pub use build::{BuildResponse, Enforced, InsufficientBalance, Simulation};
+pub use build::{BuildResponse, Enforced, ExpectedPair, InsufficientBalance, Simulation};
 pub use exchange::{ExchangeInfo, Listing, ListingPair, Market, MarketPage, MarketVersion, Token};
 pub use history::{
     BatchSettle, Flip, FlipPair, History, HistoryEvent, HistoryKind, HistoryOrder, HistoryQuery,
@@ -128,6 +128,8 @@ pub struct BackendChain {
     pub router: Option<Address>,
     /// Its Broker factory, likewise.
     pub broker_factory: Option<Address>,
+    /// Its FlipStrategyFactory, likewise, and none where the API is from before the field.
+    pub flip_factory: Option<Address>,
     /// The router's WETH and the book's id of it, likewise, and none while the book has not registered it.
     pub weth: Option<BackendWeth>,
 }
@@ -156,6 +158,7 @@ impl BackendInfo {
                     reducer_version: wire::number(c, "reducerVersion")?,
                     router: wire::address_or_null(c, "router")?,
                     broker_factory: wire::address_or_null(c, "brokerFactory")?,
+                    flip_factory: flip_factory_of(c)?,
                     weth: or_null(wire::field(c, "weth")?, |w| {
                         Ok(BackendWeth {
                             address: wire::address(w, "address")?,
@@ -199,6 +202,23 @@ fn next_of<T>(
         return Ok(None);
     }
     read(v, "next")
+}
+
+/// `orderListId` of a fill, a claim or a cancel (BACKEND_API 4.3, 4.4): the order's Flip to Make pair, or none. A
+/// service from before the field writes none of it, which reads as none.
+fn order_list_of(v: &Value) -> Result<Option<String>, WireError> {
+    if v.get("orderListId").is_none() {
+        return Ok(None);
+    }
+    wire::text_or_null(v, "orderListId")
+}
+
+/// `flipFactory` of a chain (BACKEND_API 1.1). A service from before the field writes none of it, which reads as none.
+fn flip_factory_of(v: &Value) -> Result<Option<Address>, WireError> {
+    if v.get("flipFactory").is_none() {
+        return Ok(None);
+    }
+    wire::address_or_null(v, "flipFactory")
 }
 
 /// `next` of a page of markets (BACKEND_API 1.3), a market id.

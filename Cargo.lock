@@ -2900,7 +2900,7 @@ dependencies = [
 
 [[package]]
 name = "olobook-conformance"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "alloy-primitives",
  "flate2",
@@ -2910,7 +2910,7 @@ dependencies = [
 
 [[package]]
 name = "olobook-core"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "alloy-primitives",
  "num-bigint 0.5.1",
@@ -2921,7 +2921,7 @@ dependencies = [
 
 [[package]]
 name = "olobook-sdk"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "alloy-consensus",
  "alloy-network",

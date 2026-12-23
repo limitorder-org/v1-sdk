@@ -1,8 +1,9 @@
 //! The calls a transaction can make (TRANSACTIONS 2, 4; OLO_INDEXING 3 the book's entries; OLO_ROUTER Interface the
-//! router's; IBROKER a Broker clone's; ERC-20 `approve`): their selectors, their typed arguments, and calldata read
-//! strictly (the canonical ABI encoding of arguments every one of which reads strictly) and written. A book and a
-//! clone share selectors (`place(uint256,uint256)`, `take`, `withdraw(address,uint256)`), so calldata is read as a
-//! call to one kind of contract, the target's.
+//! router's; IBROKER a Broker clone's; BROKER_HOSTING "FlipStrategy" a clone's strategy's `amendPair`; ERC-20
+//! `approve`): their selectors, their typed arguments, and calldata read strictly (the canonical ABI encoding of
+//! arguments every one of which reads strictly) and written. A book and a clone share selectors
+//! (`place(uint256,uint256)`, `take`, `withdraw(address,uint256)`), so calldata is read as a call to one kind of
+//! contract, the target's.
 
 mod codec;
 
@@ -11,6 +12,7 @@ use thiserror::Error;
 
 use crate::protocol::broker_ops::{BulkError, encode_bulk};
 use crate::protocol::error::OpsError;
+use crate::protocol::ids::Tick;
 use crate::protocol::market_op::MarketOp;
 use crate::protocol::ops_stream::{OpsEncodeError, OpsStream};
 use crate::protocol::params::{ParamsError, PlaceParams, SettleParams, TakeParams, amount_words};
@@ -66,6 +68,8 @@ pub mod selector {
     pub const RUN_BULK: [u8; 4] = [0x47, 0xcb, 0x27, 0x05];
     /// Clone `depositToBook(address,uint256)`.
     pub const DEPOSIT_TO_BOOK: [u8; 4] = [0xbc, 0x83, 0x34, 0x24];
+    /// FlipStrategy `amendPair(uint256,uint32,uint256,uint256,uint256,uint256,uint8)`.
+    pub const AMEND_PAIR: [u8; 4] = [0x5c, 0x69, 0x81, 0xc2];
     /// ERC-20 `approve(address,uint256)`.
     pub const APPROVE: [u8; 4] = [0x09, 0x5e, 0xa7, 0xb3];
 }
@@ -79,6 +83,8 @@ pub enum Target {
     Router,
     /// A Broker clone.
     Broker,
+    /// A Broker clone's FlipStrategy.
+    Strategy,
     /// An ERC-20 token (an approval).
     Token,
 }
@@ -100,7 +106,8 @@ pub enum CallError {
         /// The entry.
         entry: &'static str,
     },
-    /// An argument outside its type: an address with high bytes, a `uint8` past 255, a `Settlement` past 1.
+    /// An argument outside its type: an address with high bytes, a `uint8` past 255, a `uint32` or a tick past 2^32 − 1,
+    /// a `Settlement` past 1.
     #[error("{field} outside its type")]
     Field {
         /// The argument.
@@ -371,6 +378,38 @@ pub enum BrokerCall {
     },
 }
 
+/// A FlipStrategy's `amendPair(c, pairId, bidTick, bidAmount, askTick, askAmount, flags)` (BROKER_HOSTING
+/// "FlipStrategy"): both legs of a pair at the ticks given, each with the amount given, or with what it rests for 0,
+/// after the pair's fills flipped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AmendPair {
+    /// The market's current C.
+    pub c: U256,
+    /// The pair's id.
+    pub pair_id: u32,
+    /// The bid leg's tick.
+    pub bid_tick: Tick,
+    /// The bid leg's amount, 0 for what it rests.
+    pub bid_amount: U256,
+    /// The ask leg's tick.
+    pub ask_tick: Tick,
+    /// The ask leg's amount, 0 for what it rests.
+    pub ask_amount: U256,
+    /// The settle flag of what the legs escrow, AUTO (0x04) or none, and in bits 4-7 the probes of a leg placed again.
+    pub flags: u8,
+}
+
+impl AmendPair {
+    /// The tick and the amount of the bid leg, or of the ask leg.
+    pub fn side(&self, is_bid: bool) -> (Tick, U256) {
+        if is_bid {
+            (self.bid_tick, self.bid_amount)
+        } else {
+            (self.ask_tick, self.ask_amount)
+        }
+    }
+}
+
 /// A decoded call.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Call {
@@ -380,6 +419,8 @@ pub enum Call {
     Router(RouterCall),
     /// To a Broker clone.
     Broker(BrokerCall),
+    /// To a Broker clone's FlipStrategy: `amendPair`, the one entry of its that a build calls (TRANSACTIONS 2).
+    Strategy(AmendPair),
     /// ERC-20 `approve(spender, amount)`.
     Approve {
         /// The spender.
@@ -425,6 +466,18 @@ pub fn encode_call(call: &Call) -> Result<Vec<u8>, CallError> {
         Call::Book(book) => encode_book(book),
         Call::Router(router) => encode_router(router),
         Call::Broker(broker) => encode_broker(broker),
+        Call::Strategy(amend) => Ok(codec::encode(
+            selector::AMEND_PAIR,
+            &[
+                word(amend.c),
+                word(U256::from(amend.pair_id)),
+                word(U256::from(amend.bid_tick.0)),
+                word(amend.bid_amount),
+                word(U256::from(amend.ask_tick.0)),
+                word(amend.ask_amount),
+                small(amend.flags),
+            ],
+        )),
         Call::Approve { spender, amount } => Ok(codec::encode(
             selector::APPROVE,
             &[addr(*spender), word(*amount)],

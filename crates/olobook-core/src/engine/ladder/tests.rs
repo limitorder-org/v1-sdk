@@ -5,6 +5,7 @@ use alloy_primitives::{U256, uint};
 use num_bigint::{BigInt, BigUint};
 
 use super::*;
+use crate::engine::error::TakeRefusal;
 use crate::engine::fixtures::*;
 use crate::state::test_support::logs::*;
 
@@ -463,4 +464,62 @@ fn a_kept_sub_order_below_min_quote_does_not_refuse_a_cancel_of_its_neighbour() 
         .collect();
     assert_eq!(kinds, vec![(BatchKind::Cancel, 0b10)]);
     assert_eq!((p.escrow_base, p.escrow_quote), (U256::ZERO, U256::ZERO));
+}
+
+/// Spec: TRANSACTIONS 3 ("What an amend or a ladder rests": the tick of each order a ladder rests a maker tick of the
+/// market, its amount worth minQuote there; "Ladders": a modify names exactly the changed indices); OLO_INDEXING 1.2
+/// (the maker ticks are 3,600,000 .. 66,599,999 on the spacing; minQuote holds the stored amount), 3 (manageBatchSubs:
+/// the rested orders are all checked; a buy's quote and fee as above)
+#[test]
+fn a_ladder_rests_only_what_the_book_would() {
+    let one = Tick(34_200_000);
+    let mut chain = crate::derived::fixtures::listed_as(Config {
+        spacing: 10,
+        min_quote: 1_000_000,
+        ..crate::derived::fixtures::market_config(1, 1, 2, 50)
+    });
+    let planned = |chain: &Chain, orders| plan(&Overlay::new(&chain.state), &request(orders));
+    let tick = |t: u32| order(Tick(t), false, 10_000_000);
+    let off: Result<SlotPlan, _> = Err(EngineError::Refused(TakeRefusal::TickOutOfRange));
+    let below = Err(EngineError::BelowMinQuote);
+    let none_rests = [one.0 + 1, 3_599_990, 66_599_999, 66_600_000];
+    // A post rests its every order; 999,999 at P = 1 is worth less than minQuote, 1,000,000 is worth it.
+    for index in 0..4 {
+        let with = |changed| {
+            let mut orders = [tick(one.0); 4];
+            orders[index] = changed;
+            planned(&chain, orders)
+        };
+        for t in none_rests {
+            assert_eq!(with(tick(t)), off, "{index} {t}");
+        }
+        assert_eq!(with(order(one, false, 999_999)), below, "{index}");
+        assert!(with(order(one, false, 1_000_000)).is_ok(), "{index}");
+        assert!(with(tick(66_599_990)).is_ok(), "{index}");
+    }
+    let resting = Some((one.0, false, u(10_000_000)));
+    post(&mut chain, bob(), 7, [resting, resting, None, None]);
+    let bought = TakeEv {
+        key: market_key(1, 1),
+        taker: alice(),
+        buy: true,
+        count: 1,
+        base: 9_500_000,
+        quote: 9_500_000,
+        fee: 475,
+        fills: batch_fills(bob(), 7, &[(0, 0, 9_500_000)]),
+    };
+    chain.ok(&[vec![bought.ev()]]);
+    // A modify rests the changed orders alone: the one kept beside them, 500,000 at P = 1, is worth less than minQuote.
+    let beside = |changed| planned(&chain, [order(one, false, 500_000), changed, None, None]);
+    for t in none_rests {
+        assert_eq!(beside(tick(t)), off, "{t}");
+    }
+    assert_eq!(beside(order(one, false, 999_999)), below);
+    let moved = beside(order(one, false, 1_000_000)).unwrap();
+    let call = &moved.calls[0].params;
+    assert_eq!(
+        (moved.calls.len(), call.kind, call.mask),
+        (1, BatchKind::Modify, 0b10)
+    );
 }

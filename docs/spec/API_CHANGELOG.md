@@ -4,6 +4,58 @@ What each release of the backend changes for a client of its API, newest first. 
 `GET /v1/info` gives. The API is not final: a release may change or remove what an earlier one had, and this page says
 so under **Removed** and **Changed**. It begins with 0.10.0. `BACKEND_API.md` is the API as it is now.
 
+## 0.12.0
+
+### Added
+
+- **`expectedPair`** in a build's answer: for an amend of a Flip to Make leg, both legs as it would leave them (BACKEND_API
+  3.6).
+- **`flipFactory`** in each chain of `GET /v1/info`: the FlipStrategyFactory (BACKEND_API 1.1).
+
+### Changed
+
+- **An amend of a Flip to Make leg** keeps the order in its pair. The request is as it was. The main transaction calls
+  `amendPair` on the clone's FlipStrategy, where it called the clone's `amend`. A client that keeps a list of the
+  contracts it calls adds the strategy. The pair's unclaimed fills flip first, and `quantity` counts what they add to
+  the order. A price that leaves the pair's bid not below its ask is refused, as is an amend while the clone is paused
+  or its strategy has no seat (BACKEND_API 1.5, 3.6).
+- **`sdkVersion`** below 0.8.0 is refused on every build (`-1100`, `sdkVersion`): upgrade the SDK (BACKEND_API 1.1).
+- **What an amend or a ladder rests** is held to the market's terms, as an order's rest is: a tick that is no maker tick
+  is refused, and so is an amend to a `quantity` worth less than `minQuote` (`-1100`, BACKEND_API 1.5). The refusal names an
+  amend's `tick`, `price` or `quantity`, and a ladder's `orders`. A tick above the grid's highest, 66,599,999, is a
+  malformed field in every build that takes one.
+
+## 0.11.0
+
+### Added
+
+- **`orderListId`** on closed orders (`allOrders`, `GET order`), on the maker fills of `myTrades` and of `@user`, and on
+  the `fill`, `claim` and `cancel` rows of `history`: the Flip to Make pair the order was placed for (BACKEND_API 4.3).
+
+### Changed
+
+- **`orderListId`** of an open order is the pair it was placed for, no longer the live pair whose leg it is now. An
+  order left behind by a cancelled pair keeps its id; a plain order placed where a pair's empty leg would rest has none.
+  Which orders are the legs of a live pair now is what `openOrderList` answers, not this field (BACKEND_API 4.3, 4.5).
+- **An order built through a Broker clone that has a FlipStrategy** rests at no position that a live Flip to Make pair
+  of the clone names at the view, nor does one of its probes, so that no pair takes it for its leg. A position was
+  picked without regard to the pairs (TRANSACTIONS.md 3, "Position").
+
+### Clarified
+
+The API answers as it did; its documents now say what they left out or said wrongly.
+
+- **An amend's `quantity`** is what the order rests after the amend, not its total as in Binance's amend: what has
+  filled is not counted in it. A resting amount of 2^30 base wei or more keeps its first 9 or 10 significant digits, so
+  `origQty` can be a little below the `quantity` sent (BACKEND_API 3.6, 4.3).
+- **`timeInForce`** is required for a `LIMIT`; a `LIMIT_MAKER` without it is `GTC` (BACKEND_API 3.1).
+- **A token's `symbol`, `name` and `decimals`** are null when not read yet, not only when unreadable, and can come with
+  a later block. A market's `symbol` then changes: keep a market by its `marketId` (BACKEND_API 1.3).
+- **`avgLiquidity24h`** of `GET rebates` is a whole number of quote wei: `Amount` in the OpenAPI document, which had
+  `Decimal` (BACKEND_API 5.4).
+- **`expiry`** of a delegate in `GET brokers` is an unsigned 64-bit integer, up to 2^64 − 1: the OpenAPI document gives
+  its `format`, `uint64` (BACKEND_API 5.3).
+
 ## 0.10.0
 
 ### Added
@@ -32,7 +84,7 @@ one it can send in another. The old form of each is gone: a body or a query that
 | --- | --- | --- |
 | a pool order's id, `orderId`, in the bodies of `order/amend`, `order/cancel` and `order/claim/build` | a decimal string, though every answer writes hex | `0x` and 64 lowercase hex digits, as every answer writes it (BACKEND_API 1.2) |
 | `orderId` in the query of `GET order` | the hex of an answer, in any letter case | the same hex, in lowercase alone (BACKEND_API 1.2) |
-| an `orderId` whose tag is none of the market's versions', as another market's is | a body read its version and its position alone, and could so name another order; `GET order` answered `404 -2013` | refused, `details.param` `orderId` (BACKEND_API 1.2) |
+| an `orderId` whose tag is none of the market's versions' | a body read its version and its position alone; `GET order` answered `404 -2013` | refused, `details.param` `orderId` (BACKEND_API 1.2) |
 | the order in the bodies of `order/amend`, `order/cancel` and `order/claim/build` | fields of the body: `"kind": "pool", "version": 1, "position": 7`, or `"kind": "batch", "version": 1, "slot": 4, "index": 2`, or `"kind": "slot", "version": 1, "slot": 4` | one object: `"order": { "kind": "pool", "version": 1, "pos": 7 }`, or `"order": { "kind": "batch", "version": 1, "slot": 4, "index": 2 }`, or, for a claim, `"order": { "kind": "slot", "version": 1, "slot": 4 }`; or `orderId`, never both (BACKEND_API 1.2, 3.6) |
 | `order` in `GET history`, `myTrades`, `GET rebates` and `@user`'s trades | `{ kind, pos, slot, index }` | `{ kind, version, pos, slot, index }`, which a body takes as it is (BACKEND_API 1.2) |
 | a batch settle in `GET history` | `"slot": 4` | `"order": { "kind": "slot", "version": 1, "pos": null, "slot": 4, "index": null }` (BACKEND_API 4.4) |

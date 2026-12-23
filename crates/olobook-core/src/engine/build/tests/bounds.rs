@@ -52,6 +52,7 @@ pub(super) fn facts(
             owner: intent.from,
         }),
         order_side,
+        hosting: None,
         live_mask,
         fee_on_transfer: BTreeSet::new(),
         older: None,

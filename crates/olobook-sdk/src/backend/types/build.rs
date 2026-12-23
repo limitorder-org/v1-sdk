@@ -1,7 +1,7 @@
 //! A build's answer as the backend writes it (BACKEND_API 3.6; TRANSACTIONS 1, 3): its unsigned transactions, which the
 //! checks before signing hold to the intent and the bounds the user confirmed (TRANSACTIONS 5), and beside them what
-//! the backend says of them: `enforced`, `estimated`, `crosses`, `expectedOrder`, `simulation` and `batch`. Those are
-//! shown, never trusted: no check reads one, and nothing here has compared one with the transactions.
+//! the backend says of them: `enforced`, `estimated`, `crosses`, `expectedOrder`, `expectedPair`, `simulation` and
+//! `batch`. Those are shown, never trusted: no check reads one, and nothing here has compared one with the transactions.
 
 use alloy_primitives::{Address, U256};
 use olobook_core::engine::EstimatedTake;
@@ -10,7 +10,9 @@ use olobook_core::protocol::verify::{TxKind, UnsignedTx};
 use serde_json::Value;
 
 use super::take::estimated_take;
-use super::{BackendView, OrderName, amount_or_null, flag_or_null, or_null, small_or_null};
+use super::{
+    BackendView, OrderName, amount_or_null, flag_or_null, or_null, owned, small, small_or_null,
+};
 use crate::wire::{self, WireError};
 
 /// What the chain enforces of a build's calldata (BACKEND_API 3.6; TRANSACTIONS 1, 2), decoded from it; none where the
@@ -99,6 +101,42 @@ impl Simulation {
     }
 }
 
+/// The pair of an amended Flip to Make leg as the main would leave it at the view (BACKEND_API 3.6 `expectedPair`), its
+/// fields those of a `pair_updated` of the history (4.4).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ExpectedPair {
+    /// The pair, `"<clone>:<pairId>"` (4.3).
+    pub order_list_id: String,
+    /// Its bid leg's tick.
+    pub bid_tick: Tick,
+    /// Its price (1.2).
+    pub bid_price: Option<String>,
+    /// What the bid leg would rest, base wei, as the book stores it: 0 for an empty one.
+    pub bid_qty: U256,
+    /// Its ask leg's tick.
+    pub ask_tick: Tick,
+    /// Its price.
+    pub ask_price: Option<String>,
+    /// What the ask leg would rest, likewise.
+    pub ask_qty: U256,
+}
+
+impl ExpectedPair {
+    /// `expectedPair`.
+    pub fn read(v: &Value) -> Result<Self, WireError> {
+        Ok(Self {
+            order_list_id: owned(v, "orderListId")?,
+            bid_tick: Tick(small(v, "bidTick")?),
+            bid_price: wire::text_or_null(v, "bidPrice")?,
+            bid_qty: wire::amount(v, "bidQty")?,
+            ask_tick: Tick(small(v, "askTick")?),
+            ask_price: wire::text_or_null(v, "askPrice")?,
+            ask_qty: wire::amount(v, "askQty")?,
+        })
+    }
+}
+
 /// A build's answer (BACKEND_API 3.6).
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
@@ -123,6 +161,9 @@ pub struct BuildResponse {
     /// The order a place would make at the view, no promise: the market's version and the position the backend picked;
     /// none for every other build.
     pub expected_order: Option<OrderName>,
+    /// The pair of an amended Flip to Make leg as the main would leave it at the view, no promise either; none for every
+    /// other build, and for every one where the API is from before the field.
+    pub expected_pair: Option<ExpectedPair>,
     /// The simulation.
     pub simulation: Simulation,
 }
@@ -170,6 +211,10 @@ impl BuildResponse {
             estimated: or_null(wire::field(v, "estimated")?, estimated_take)?,
             crosses: flag_or_null(v, "crosses")?,
             expected_order: or_null(wire::field(v, "expectedOrder")?, OrderName::read)?,
+            expected_pair: match v.get("expectedPair") {
+                Some(pair) => or_null(pair, ExpectedPair::read)?,
+                None => None,
+            },
             simulation: Simulation::read(wire::field(v, "simulation")?)?,
         })
     }

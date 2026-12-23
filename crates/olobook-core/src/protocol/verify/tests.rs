@@ -6,6 +6,7 @@ mod account;
 mod bounds;
 mod ladder;
 mod maker;
+mod pair;
 mod route;
 mod swap;
 mod versions;
@@ -72,6 +73,7 @@ fn facts() -> Facts {
             owner: USER,
         }),
         order_side: None,
+        hosting: None,
         live_mask: None,
         older: None,
         fee_on_transfer: BTreeSet::new(),

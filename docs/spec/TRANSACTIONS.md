@@ -4,7 +4,9 @@ What the backend builds for each request, what the chain enforces once the trans
 it needs, and what a thin SDK checks before it signs. The backend builds with `olobook-sdk`'s engine (the same code a
 thick SDK runs), so these rules are the engine's, and a thick SDK that builds for itself follows them too. Documents
 of this repository are named bare (BACKEND_API.md); `IS X.md` names `v1-indexing-service/docs/X.md`.
-Contract behaviour is that of v1-core `8ae05c4` and v1-periphery.
+Contract behaviour is that of v1-core `8ae05c4`, the book's contracts, which "core" before a contract or a function
+names, and of v1-periphery, whose `docs/` hold the book's specification, OLO_INDEXING (OI), the router's,
+OLO_ROUTER, and the Broker clones', BROKER_HOSTING.
 
 ## 1. Requests and hard constraints
 
@@ -19,7 +21,8 @@ A build request carries the user's intent: the market, side, order type, amounts
 - **Hard constraints**:
   - `limitTick` (or `price`): the worst price, every list entry's tick within it, and an order's own price;
   - `maxIn`: the most of the input token spent, from every source the funding allows: the wallet and the book account
-    alike, so `book_only` too. It holds whether or not the build needs an approval (4);
+    alike, so `book_only` too. It holds whether or not the build needs an approval (4). What an `amendPair` spends to
+    put the other side's tick back is not in it (2, "Through a Broker clone");
   - `minOut`: the least of the output token received;
   - `deadline`: unix seconds after which the transaction must not run;
   - the rounding the user accepts, `maxExtraOut`, `maxUnspent` or `maxUnsold`, where BACKEND_API 3.5 requires one: the
@@ -115,7 +118,7 @@ bounds above.
 | the same, over several markets or through an intermediate token: a thick SDK's preview, built and signed by none in v1 (BACKEND_API 3.3) | router `swapRoute` of more hops | as `swap` | as `swap` | as `swap` | as `swap` | as `swap` |
 | MARKET or LIMIT with IOC or FOK, `funding = book_only` | book `take` | none: the account alone | the amount in the input's unit, or ticks | FOK in the output's unit, or ticks; with IOC, 0 | none | the fills |
 | the same, `book_then_wallet` | book `take` | AUTO | as `book_only` | as `book_only` | none | how much comes from the wallet |
-| LIMIT GTC that crosses at `asOfBlock` (3, "Crossing") | book `takeThenRest` | none, AUTO or WALLET by `funding` | a sell: `amount` base. A buy: at most `ceil(A × P(limitTick)) + ceil(A × P(limitTick) × f) + 1`, `f` the fee rate: the fills F at the limit or better and a rest of at most A − F together | none: what does not fill rests | none | how much fills |
+| LIMIT GTC that crosses at the view (3, "Crossing") | book `takeThenRest` | none, AUTO or WALLET by `funding` | a sell: `amount` base. A buy: at most `ceil(A × P(limitTick)) + ceil(A × P(limitTick) × f) + 1`, `f` the fee rate: the fills F at the limit or better and a rest of at most A − F together | none: what does not fill rests | none | how much fills |
 | LIMIT GTC that does not cross; LIMIT_MAKER (GTC only) | book `place` | as above | its escrow: an ask's stored amount of base, a bid's `quoteUp(stored, tick)` | none | none | that it rests uncrossed (3) |
 | amend | book `modify` | as above | the **whole new escrow**: an ask's `stored` base, a bid's `quoteUp(stored, newTick)` | none | none | the net payment: the refund is of what is still open at inclusion, and fills before then can shrink it to 0 (core `OloBookOrders`, `_modifyOp`) |
 | cancel, claim | book `cancel`, `claim` | none (into the book account) or WALLET (to the wallet) | nothing is paid | none | none | the amounts: they depend on fills before inclusion |
@@ -128,13 +131,15 @@ else is the sender's, whoever the recipient is. ERC-20 input the take does not s
 native ETH it does not spend is sent back to the sender, which must accept it. A route of one hop leaves nothing in the
 router: its whole output goes to the recipient.
 
-**Through a Broker clone.** A clone is the maker, so its owner's intents go to the clone's own entries. They are not
-the book's names, and some take a `Settlement` (IBroker):
+**Through a Broker clone.** A clone is the maker, so its owner's intents go to the clone's own entries, all but an amend
+of a Flip to Make leg, which goes to the clone's FlipStrategy. They are not the book's names, and some take a
+`Settlement` (IBroker):
 
 | Intent | Clone entry |
 | --- | --- |
 | LIMIT (rest) | `place(k, params)` |
-| amend | `amend(k, params)` |
+| amend, an order that is no leg of a live Flip to Make pair | `amend(k, params)` |
+| amend, a leg of a live Flip to Make pair (3, "Amending a leg") | the FlipStrategy's `amendPair(c, pairId, bidTick, bidAmount, askTick, askAmount, flags)`: the order's side with its new tick and amount, the other side with the pair's own tick and amount 0, which keeps what rests there |
 | cancel | `cancel(k, params, Settlement)` |
 | claim | `claim(k, params, Settlement)` |
 | claim, then rest the proceeds (not in v1) | `claimToPlace(k, claimParams, placeParams)` |
@@ -147,15 +152,20 @@ the book's names, and some take a `Settlement` (IBroker):
 
 - **Settle flags.** A clone's params carry AUTO at most; the clone adds CALLBACK, and rejects WALLET
   (`SettleFlagRejected`). So `funding = book_only` is no flag, and `book_then_wallet` is AUTO: the clone's account
-  first, then the owner's wallet through the clone. `wallet` alone is not available.
+  first, then the owner's wallet through the clone. `wallet` alone is not available. `amendPair`'s `flags` take the
+  same.
 - **Payouts.** A take's output stays in the clone's account. A claim's or cancel's release, a batch cancel's or claim's
   included, goes by `Settlement`, which the request's `release` picks (BACKEND_API 3.6): `book` is `Internal`, into the
   clone's account, and `wallet` is `OwnerWallet`, to the owner. Every other operation settles `Internal`: `place`,
-  `amend`, `take` and `takeThenRest` take no `Settlement`, and the clone settles a batch post, replace or modify
-  `Internal` whatever `manageBatch` names (Broker `_exec`). So those are built with `Internal`, and a request through a
-  clone that asks for the release to go to the wallet for one of them is refused (`-1100`, `release`): the chain would
-  put it in the clone's account.
-- **Bounds.** As the book entry each wraps. There is no deadline, except `relayBulk`'s signed `deadline`.
+  `amend`, `amendPair`, `take` and `takeThenRest` take no `Settlement`, and the clone settles a batch post, replace or
+  modify `Internal` whatever `manageBatch` names (Broker `_exec`). So those are built with `Internal`, and a request
+  through a clone that asks for the release to go to the wallet for one of them is refused (`-1100`, `release`): the
+  chain would put it in the clone's account.
+- **Bounds.** As the book entry each wraps. An `amendPair` spends at most the amended side's whole new escrow, as an
+  `amend` of that order does: its flip pays from the pair's own fills, and the other side, its tick and amount kept,
+  pays nothing. When another transaction has changed that side's tick by inclusion, the call puts it back, which can
+  spend its token too: from the clone's account, and with AUTO then from the wallet, up to the wallet's allowance to the
+  clone (3, "Amending a leg"). There is no deadline, except `relayBulk`'s signed `deadline`.
 
 **Deposits and withdrawals.** A request that moves a token between the wallet and its book account is one entry:
 
@@ -317,11 +327,51 @@ backend's token list flags tokens known to take a fee. A hard `minOut` on a flag
   router would revert the swap (`Expired`) wherever it is included.
 - **LIMIT_MAKER.**
   - Enforced: a `place` never takes; the order only rests.
-  - Not enforced: that it rests uncrossed. The API refuses a LIMIT_MAKER that would cross at `asOfBlock`. If the book
+  - Not enforced: that it rests uncrossed. The API refuses a LIMIT_MAKER that would cross at the view. If the book
     moves before inclusion, the order rests crossed: it fills only at its own tick, as a maker. A bid can thus buy at
     its own price while lower asks rest, and IS STATE.md 5's crossing classes mark it.
 - **Position.** A `place` lands at the build's `pos` or one of the next `probes` positions (at most 15), and reverts
-  (`SlotBusy`) when all are busy by then.
+  (`SlotBusy`) when all are busy by then. The rest of a `takeThenRest` lands the same way (at most 7), and its revert
+  undoes the fills too.
+  - **A clone's Flip to Make pairs.** When the maker is a Broker clone with a FlipStrategy, the build picks no position,
+    and no probe, that a live pair of that strategy names in the market at the view: its `bidPos` and its `askPos`, an
+    empty leg's too, and those of a pair of an older version, which a flip moves into the current one at the same
+    positions. The strategy knows a leg by its position (BROKER_HOSTING, "FlipStrategy"): it can take a plain order
+    there for the leg, so that a flip claims the order's fills and a cancel of the pair cancels it, and otherwise the
+    order holds the leg's place. The rule covers every order that a build rests at a position it picks, the clone's
+    `place` and the rest of its `takeThenRest`; the router rests none, an amend stays where the order is, and a ladder's
+    slot is no position. A leg that its `amendPair` has to rest again ("Amending a leg") goes back to its own position,
+    or past it when another order holds it: the strategy picks that, not the build.
+  - **The probes** end before the first position so named, down to none. The book tries nothing past them, so the order
+    rests at none of those positions, whatever is busy by then. When no other position is free, the build is refused as
+    any without a free one is (`503`, `-1001`, BACKEND_API 1.5).
+  - **By inclusion.** The rule reads the view alone. It does not cover a position that a pair comes to name between the
+    build and its inclusion: a pair hosted or relocated by then, or a leg that landed past a busy position.
+- **What an amend or a ladder rests.** An amend's new tick, and the tick of each order a ladder rests, must be a maker
+  tick of the market, and the amount worth at least `minQuote` there. Any other is refused at the view (`-1100`, BACKEND_API
+  1.5), since the book reverts it (`TickOutOfRange`, `SizeOutOfRange`); so is an amend that keeps an order worth less
+  than `minQuote` as it is, though the book takes that one when it has fills to pay.
+- **Amending a leg.** An amend of a Flip to Make leg is the strategy's `amendPair`, also when only the amount changes:
+  the clone's `amend` would leave the pair at its old tick, where its next flip rests another order, and would pay the
+  leg's fills out of the pair.
+  - **A leg** is what the strategy takes for one at the view (IS EVENTS.md 5.6): the clone's live pool order at a live
+    pair's position for its side, on that side, at the pair's tick for it, in the market's current version, where the
+    last leg that the strategy rested was this pair's. What decides is that the strategy takes the order for the leg,
+    however it was placed: one that the clone placed itself where the leg had rested and left, on its side at its tick,
+    is the leg, and its amend moves the pair. The order's `orderListId`, the pair it was placed for (BACKEND_API 4.3), does
+    not decide: an order whose pair is gone, or that has left its pair's tick, is no leg and gets the clone's `amend`,
+    whatever its `orderListId`, and one in the leg's place is the leg without one.
+  - **The call.** The pair's fills flip first, whatever the policy's minimum, and under a disabled policy too. The
+    order's amount is always written, never 0, so that the calldata holds what it spends. The probes are 7, for a leg to
+    be placed again.
+  - **Refused at the view** (`-1100`, BACKEND_API 1.5), beside what every amend is (above): a tick that leaves the bid not
+    below the ask (`BadPair`), naming the tick or the price given; an amount above 2^112 − 1, naming `quantity`; a
+    strategy that cannot act on the clone, naming `via`. The build never falls back to the clone's `amend`.
+  - **By inclusion.** A leg that has filled whole, flipped already or not, or that another transaction cancelled or
+    moved away from the pair's tick, is rested again with the amount written, paid as a new order. A pair cancelled by
+    then (`NoPair`), or a market moved to a new version (`UnknownMarket`), reverts the call. Nothing holds the other
+    leg's tick to what the build read: when another transaction has changed it, the call sets it back (BACKEND_API 3.6), and
+    `maxIn` does not count what that can spend (2, "Through a Broker clone").
 - **Ladders.** A ladder's call is picked from the slot's state at the view, its request's four orders against the
   slot's sub-orders index by index; an index is changed when the order it names differs from the sub-order resting
   there (with open units) in tick, amount or side, or names one where none rests, and dropped when it names none where
@@ -374,7 +424,7 @@ backend's token list flags tokens known to take a fee. A hard `minOut` on a flag
 | a book entry with WALLET or AUTO | the book | the entry's maxIn (2). AUTO takes the account first, but the account may hold less by inclusion |
 | a book entry without a settle flag | none: the account alone pays, and the entry reverts when it is short | none |
 | the router | the router | `amountIn` |
-| a Broker clone's entry with AUTO | the clone, which pulls from the owner for the book | the entry's maxIn |
+| a Broker clone's entry, or its strategy's `amendPair`, with AUTO | the clone, never the strategy: it pulls from the owner for the book | the entry's maxIn |
 | a deposit | the book, or the clone through `via` | `amount` |
 
 - **Per token.** The need is per token: for each token `main` pulls from the wallet, the allowance its spender holds
@@ -412,6 +462,9 @@ build for an SDK older than the forms it builds (BACKEND_API 1.1).
 - `tokenAddr(id)`: an approval's target;
 - a clone's code and its `owner()`;
 - for an amend, the order's side: `orderOf(C, pos)`'s, or the side bit of `batchOf(C, maker, slot)` for a sub-order;
+- for an amend of a pool order through a clone, whether it is a Flip to Make leg (3, "Amending a leg"): the clone's
+  strategy, `strategyOf(clone)` on the configured FlipStrategyFactory, and on it `legPairOf(C, pos)` and that pair's
+  `pairOf(C, pairId)`, held against the order `orderOf` gives;
 - for a ladder that cancels, the slot's resting sub-orders, those with open units (`batchOf(C, maker, slot)`).
 
 The SDK's own configuration also lists the output tokens its caller knows to take a fee on transfer (2, "Output tokens
@@ -466,14 +519,18 @@ twice what the user allowed. The checks:
    - the configured book;
    - the configured router;
    - the user's Broker clone. Its code must be the configured BrokerFactory's clone of the factory's
-     `implementation()`, and its `owner()` must be `from`.
+     `implementation()`, and its `owner()` must be `from`;
+   - for an amend of a Flip to Make leg, and nothing else, the clone's FlipStrategy, the `strategyOf(clone)` read above.
+     Without a configured FlipStrategyFactory a leg cannot be told, and every amend of a pool order through a clone is
+     refused;
    - for an approval, the address of the token that the intent pays, taken from the market's token ids;
 3. **Value.** 0, except a router call of native ETH in, whose `value` is its `amountIn`.
 4. **Entry.** The selector is an entry section 2 allows for the intent, with that entry's exact ABI (the clone's own
-   names and `Settlement` included). A deposit's entry is the book's `deposit` (no `via`) or the clone's
-   `depositToBook` (`via`), a withdrawal's the book's `withdraw` or the clone's `withdraw`; `withdrawTo`, a
-   `multicall`'s DEPOSIT or WITHDRAW op and every other entry are refused for them. A `swapRoute` is an entry of the
-   router rows in one shape alone, a hop with flips (check 5).
+   names and `Settlement` included). A deposit's entry is the book's `deposit` (no `via`) or the clone's `depositToBook`
+   (`via`), a withdrawal's the book's `withdraw` or the clone's `withdraw`; `withdrawTo`, a `multicall`'s DEPOSIT or
+   WITHDRAW op and every other entry are refused for them. An amend's entry is the strategy's `amendPair` when the order
+   is a Flip to Make leg by the facts above, and the clone's `amend` only when it is none. A `swapRoute` is an entry of
+   the router rows in one shape alone, a hop with flips (check 5).
 5. **Parameters.** Every parameter is decoded:
    - the market word names the request's market, with the tag of the `version` the user confirmed (BACKEND_API 3.4, 3.5);
    - side, amounts, ticks within the limit, the mode bits, FOK and `maxLeft`;
@@ -487,6 +544,8 @@ twice what the user allowed. The checks:
    - how many flips it carries: no more than the intent's `maxFlips`, when it names one (an intent that names one for a
      request that reads none (1) is not signed). The most a builder puts in a call (3, "Flips") is its own choice, and
      no check knows it;
+   - an `amendPair`'s: the pair is the order's; the order's side has the intent's tick and amount; the other side has
+     the pair's own tick, as read above, and amount 0, which keeps the amount it has; its probes are not checked;
    - settle flags matching `funding`;
    - a `Settlement`: a cancel's or a claim's (a batch's included) where the user asked the release to go, and
      `Internal` for every other operation (2, "Through a Broker clone");
@@ -509,7 +568,8 @@ twice what the user allowed. The checks:
    - every list entry's tick within `limitTick`, and a rest at `limitTick`;
    - the most the main can spend, from the wallet and the book account alike, `≤ maxIn`: a router call's `amountIn`;
      a book take's amount in the input's unit or the ticks' bound; a `takeThenRest`'s or an order's bound of 2; a
-     modify's whole new escrow; a deposit's `amount`;
+     modify's whole new escrow, an `amendPair`'s that of the order's side, without what putting the other side's tick
+     back can spend (2); a deposit's `amount`;
    - the least it receives `≥ minOut`: a router call's `amountOut`, a book take's FOK in the output's unit or the
      ticks' bound; and on a router call `amountOut ≥` the target of an exact-out request;
    - the encoded amount `A > 0`, and `A` and FOK's `maxLeft` within the confirmed rounding: `maxExtraOut`,
@@ -526,8 +586,8 @@ twice what the user allowed. The checks:
    (1) is not signed either. A withdrawal names no recipient: its entry pays the wallet itself, the book's `withdraw`
    `msg.sender`, which check 1 holds to `from`, and the clone's its `owner()`, which check 2 holds to `from`.
 8. **Approvals.**
-   - **An `approve`.** Its target is the token, its spender the expected contract, and its amount at most the need
-     (unlimited only when the user asked).
+   - **An `approve`.** Its target is the token, its spender the expected contract (4: an `amendPair`'s is the clone),
+     and its amount at most the need (unlimited only when the user asked).
    - **A deposit's** one group is for its `token`, the spender the book or the clone, the amount at most the intent's
      `amount` (all ones only when the user asked for unlimited); a withdrawal has none.
    - **A permit entry** (`swapWithPermit`, `swapRouteWithPermit`) is refused: v1 builds and signs none (4).

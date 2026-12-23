@@ -169,7 +169,7 @@ fn hold(
             prop_assert!(estimated.flips.is_empty() && estimated.gas.is_none());
             walk::take(&mut view, *k, p, list).unwrap()
         }
-        other @ (Call::Book(_) | Call::Broker(_) | Call::Approve { .. }) => {
+        other @ (Call::Book(_) | Call::Broker(_) | Call::Strategy(_) | Call::Approve { .. }) => {
             panic!("not a take: {other:?}")
         }
     };

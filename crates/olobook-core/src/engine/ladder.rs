@@ -22,17 +22,19 @@ use num_bigint::{BigInt, BigUint};
 use crate::derived::prices::tick_price;
 use crate::derived::rational::Rational;
 use crate::engine::error::EngineError;
+use crate::engine::limit::check_rests;
 use crate::engine::overlay::{Overlay, slot_key};
 use crate::protocol::amount::pow10;
 use crate::protocol::batch_word::BatchKind;
 use crate::protocol::enforce::batch_escrows;
 use crate::protocol::grid::{
-    MAX_TICK, MIN_MAKER_TICK, Stored, meets_min_quote, snap, tick_at_or_above, tick_at_or_below,
+    MAX_TICK, MIN_MAKER_TICK, Stored, snap, tick_at_or_above, tick_at_or_below,
 };
 use crate::protocol::ids::{MarketId, Slot, Tick, VersionNo};
 use crate::protocol::intent::LadderOrder;
 use crate::protocol::params::{BatchParams, Tag};
 use crate::state::VersionKey;
+use crate::state::types::Market;
 
 /// A maker tick for a price at `tick` (OLO_INDEXING 6): snapped to `spacing`, a bid down and an ask up, then clamped
 /// to `3,600,000 ..= 66,599,999 − 66,599,999 % spacing`.
@@ -202,15 +204,10 @@ fn mask_of(orders: &[Option<LadderOrder>; 4]) -> u8 {
     })
 }
 
-/// Every order a call rests worth minQuote at its tick (OLO_INDEXING 1.2), as `toUnits` stores it.
-fn meet_min_quote(orders: &[Option<LadderOrder>; 4], min_quote: U256) -> Result<(), EngineError> {
-    for o in orders.iter().flatten() {
-        let stored = Stored::of(o.amount)?.amount()?;
-        if !meets_min_quote(stored, o.tick, min_quote)? {
-            return Err(EngineError::BelowMinQuote);
-        }
-    }
-    Ok(())
+/// The orders a call rests, each at a maker tick and worth minQuote there ([`check_rests`]).
+fn check_orders(market: &Market, orders: &[Option<LadderOrder>; 4]) -> Result<(), EngineError> {
+    let mut rested = orders.iter().flatten();
+    rested.try_for_each(|o| check_rests(market, o.tick, o.amount))
 }
 
 /// A cancel of the slot in each older version where it holds sub-orders with open units (OLO_INDEXING 6: there it can
@@ -275,8 +272,8 @@ pub fn plan(view: &Overlay<'_>, req: &LadderRequest) -> Result<SlotPlan, EngineE
     }
     // A sub-order filled whole is live until a claim empties it, so a slot holding one is no post's (`SlotBusy`).
     if live_mask(&now) == 0 {
-        // Only the orders a call rests are escrowed and held to minQuote: a kept sub-order is neither.
-        meet_min_quote(next, market.min_quote)?;
+        // Only the orders a call rests are escrowed and checked: a kept sub-order is neither.
+        check_orders(market, next)?;
         let post = call(BatchKind::Post, 0, next);
         let (escrow_base, escrow_quote) = batch_escrows(&post.params, &post.amounts)?;
         calls.push(post);
@@ -303,7 +300,7 @@ pub fn plan(view: &Overlay<'_>, req: &LadderRequest) -> Result<SlotPlan, EngineE
             *slot = next.get(i).copied().flatten();
         }
     }
-    meet_min_quote(&changed, market.min_quote)?;
+    check_orders(market, &changed)?;
     let modify = call(BatchKind::Modify, diff.changed, &changed);
     let (escrow_base, escrow_quote) = batch_escrows(&modify.params, &modify.amounts)?;
     calls.push(modify);

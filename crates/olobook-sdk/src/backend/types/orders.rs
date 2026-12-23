@@ -7,7 +7,7 @@ use olobook_core::protocol::ids::{MarketId, Pos, Slot, Tick, VersionNo};
 use olobook_core::protocol::intent::{OrderRef, Side};
 use serde_json::Value;
 
-use super::{amount_or_null, or_null, small, small_or_null};
+use super::{amount_or_null, or_null, order_list_of, small, small_or_null};
 use crate::wire::{self, WireError};
 
 /// An order's kind (BACKEND_API 1.2, "An order's name").
@@ -169,7 +169,9 @@ pub struct Order {
     /// A flip of its pair would claim its fill now (IS ALGORITHMS 7.3); false for an order that is no Flip to Make
     /// leg.
     pub flip_pending: bool,
-    /// Its live Flip to Make pair, `"<clone>:<pairId>"` (IS API 3.1 `pair`); none for any other order.
+    /// The Flip to Make pair it was placed for, `"<clone>:<pairId>"` (IS API 3.1 `pair`), whether it is open or closed
+    /// and whether the pair is still live; none for any other order. The legs of the live pairs are the `orders` of
+    /// their [`OrderList`](super::OrderList)s (4.5).
     pub order_list_id: Option<String>,
 }
 
@@ -245,8 +247,9 @@ pub enum OrderLookup {
     /// A pool order by its id.
     Id {
         /// `orderId`, `pos | tag << 206` (1.2; OLO_INDEXING 1.4), which holds its version but not its market. The
-        /// backend refuses one whose tag is none of the market's versions', another market's order's (`400 -1100`,
-        /// `details.param` `orderId`).
+        /// backend refuses one whose tag is none of the market's versions' (`400 -1100`, `details.param` `orderId`).
+        /// That does not catch every id of another market: two markets can have equal ids, and such an id, sent with
+        /// the wrong market, names the order at its position in that market. Keep an order's market with its id.
         order_id: U256,
     },
     /// A pool order by its version and its position.
@@ -300,6 +303,9 @@ pub struct MakerFill {
     pub order: OrderName,
     /// The market's version the fill took (IS API 6.3).
     pub version: VersionNo,
+    /// The order's Flip to Make pair, as [`Order::order_list_id`] names it; none for any other order, and for every one
+    /// where the API is from before the field.
+    pub order_list_id: Option<String>,
 }
 
 /// A take of the wallet's own (BACKEND_API 4.3, `myTrades` with `isMaker` false): a market order, or one of a swap's
@@ -363,6 +369,7 @@ impl MakerFill {
             tx: wire::hash(v, "tx")?,
             order: OrderName::read(wire::field(v, "order")?)?,
             version: VersionNo(small(v, "version")?),
+            order_list_id: order_list_of(v)?,
         })
     }
 }

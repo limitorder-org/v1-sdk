@@ -1,12 +1,13 @@
 //! A node's JSON-RPC (TRANSACTIONS 3, "Simulation", 5, checks 2 and 9; BACKEND_API 4.1): `eth_call` at a block by
 //! number or by hash (EIP-1898, `requireCanonical`), code, nonces, fees, sending a signed transaction and reading its
 //! receipt, with the receipt's logs as the core's `RawLog`s; and the view calls the checks before signing read for
-//! themselves (TRANSACTIONS 5): `configOf`, `tokenAddr`, `orderOf`, an ERC-20's `allowance`, a clone's `owner()` and a
-//! factory's `implementation()`. Every request names the SDK as its `User-Agent` ([`crate::http::USER_AGENT`]) unless
-//! the caller sets another, since some public nodes refuse a request that names none. Every request has a time limit,
-//! its connect one of its own, and a request past its limit fails as a timeout ([`Timeouts`]); what waits longer, a
-//! transaction until it is mined, polls with requests of its own ([`crate::pending::status`]). A node client is cheap to
-//! clone, and its clones share one counter of request ids, so the ids of its requests stay distinct across them.
+//! themselves (TRANSACTIONS 5): `configOf`, `tokenAddr`, `orderOf`, an ERC-20's `allowance`, a clone's `owner()`, a
+//! factory's `implementation()`, the FlipStrategyFactory's `strategyOf` and a FlipStrategy's `legPairOf` and `pairOf`.
+//! Every request names the SDK as its `User-Agent` ([`crate::http::USER_AGENT`]) unless the caller sets another, since
+//! some public nodes refuse a request that names none. Every request has a time limit, its connect one of its own, and
+//! a request past its limit fails as a timeout ([`Timeouts`]); what waits longer, a transaction until it is mined,
+//! polls with requests of its own ([`crate::pending::status`]). A node client is cheap to clone, and its clones share
+//! one counter of request ids, so the ids of its requests stay distinct across them.
 
 use alloy_primitives::{Address, B256, U256, hex};
 use olobook_core::protocol::events::RawLog;
@@ -112,6 +113,11 @@ fn word_at(data: &[u8], i: usize) -> Result<U256, RpcError> {
     data.get(at..at.saturating_add(32))
         .map(U256::from_be_slice)
         .ok_or_else(|| RpcError::Result("a short return".into()))
+}
+
+/// Word `i` as a `uint32`.
+fn small_word(data: &[u8], i: usize, name: &str) -> Result<u32, RpcError> {
+    u32::try_from(word_at(data, i)?).map_err(|_| RpcError::Result(name.into()))
 }
 
 fn address_word(data: &[u8], i: usize) -> Result<Address, RpcError> {
@@ -550,6 +556,54 @@ impl Rpc {
                 .await?,
             0,
         )
+    }
+
+    /// The FlipStrategyFactory's `strategyOf(clone)` (BROKER_HOSTING "FlipStrategy"): the clone's strategy, zero for none.
+    pub async fn strategy_of(
+        &self,
+        factory: Address,
+        clone: Address,
+        block: BlockRef,
+    ) -> Result<Address, RpcError> {
+        let data = calldata([0x12, 0x0b, 0x19, 0x12], &[address_arg(clone)]);
+        address_word(
+            &self.call(None, factory, &data, U256::ZERO, block).await?,
+            0,
+        )
+    }
+
+    /// A FlipStrategy's `legPairOf(C, pos)`: the pair whose leg it last rested at the position, none for none.
+    pub async fn leg_pair_of(
+        &self,
+        strategy: Address,
+        c: U256,
+        pos: u32,
+        block: BlockRef,
+    ) -> Result<Option<u32>, RpcError> {
+        let data = calldata([0x25, 0x81, 0x16, 0xe2], &[c, U256::from(pos)]);
+        let out = self.call(None, strategy, &data, U256::ZERO, block).await?;
+        let pair_id = small_word(&out, 1, "pairId")?;
+        Ok((!word_at(&out, 0)?.is_zero()).then_some(pair_id))
+    }
+
+    /// A FlipStrategy's `pairOf(C, pairId)`: the pair's bidPos, askPos, bidTick and askTick, and whether it is live in
+    /// C's version.
+    pub async fn pair_of(
+        &self,
+        strategy: Address,
+        c: U256,
+        pair_id: u32,
+        block: BlockRef,
+    ) -> Result<([u32; 4], bool), RpcError> {
+        let data = calldata([0x88, 0x02, 0x02, 0xae], &[c, U256::from(pair_id)]);
+        let out = self.call(None, strategy, &data, U256::ZERO, block).await?;
+        let pair = [
+            small_word(&out, 0, "bidPos")?,
+            small_word(&out, 1, "askPos")?,
+            small_word(&out, 2, "bidTick")?,
+            small_word(&out, 3, "askTick")?,
+        ];
+        Ok((pair, !word_at(&out, 4)?.is_zero()))
     }
 
     /// A periphery contract's `book()` (OLO_ROUTER; IBROKER): the book it serves.

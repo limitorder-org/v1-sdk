@@ -18,7 +18,9 @@ fn u(v: u64) -> U256 {
 }
 
 mod bounds;
+mod pair;
 mod properties;
+mod rests;
 mod router;
 
 const ROUTER: Address = Address::repeat_byte(0x77);

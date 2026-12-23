@@ -40,6 +40,8 @@ const REFUSING: [u8; 53] = hex!(
 const PLAIN: [u8; 53] = hex!(
     "60003560e01c8063095ea7b314602a578063dd62ed3e14602a57600080fd5b60243515602a57600080fd5b600160005260206000f3"
 );
+/// The FlipStrategyFactory the mock indexing service lists.
+const FLIP_FACTORY: Address = address!("2279b7a0a67db372996a5fab50d91eaa73d2ebe6");
 /// anvil's published account 0.
 const FROM: Address = address!("f39Fd6e51aad88F6F4ce6aB8827279cffFb92266");
 
@@ -53,9 +55,10 @@ async fn followed() -> (IndexerSource, Address) {
     (source, token)
 }
 
-/// Spec: IS API 2.1 (a deployment's `sources`: its router and Broker factory); OLO_ROUTER (the router's `weth()`);
-/// OLO_INDEXING 1.3 (a token's registry id): a thick client's configuration is the followed deployment's book, router
-/// and Broker factory, with WETH the token the router's `weth()` names, by its id; a node on another chain is refused
+/// Spec: IS API 2.1 (a deployment's `sources`: its router and its two factories); OLO_ROUTER (the router's `weth()`);
+/// OLO_INDEXING 1.3 (a token's registry id): a thick client's configuration is the followed deployment's book, router,
+/// Broker factory and FlipStrategyFactory, with WETH the token the router's `weth()` names, by its id; a node on
+/// another chain is refused
 #[tokio::test]
 async fn a_thick_clients_configuration_is_the_followed_deployments() {
     let Some(node) = start(31_337) else { return };
@@ -72,6 +75,7 @@ async fn a_thick_clients_configuration_is_the_followed_deployments() {
             book: deployment.book,
             router,
             broker_factory: deployment.broker_factory,
+            flip_factory: Some(FLIP_FACTORY),
             weth: Some(TokenId(1)),
             fee_on_transfer: BTreeSet::new(),
         }

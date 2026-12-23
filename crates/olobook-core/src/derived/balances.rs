@@ -16,7 +16,7 @@ use crate::protocol::error::ArithmeticError;
 use crate::protocol::grid::quote_down;
 use crate::protocol::ids::{TokenId, VersionNo};
 use crate::state::formulas::flip;
-pub use crate::state::formulas::flip::{AMEND, CANCEL, CLAIM, FlipJit, PLACE, pair_leg};
+pub use crate::state::formulas::flip::{AMEND, CANCEL, CLAIM, FlipJit, PLACE, leg_at, pair_leg};
 use crate::state::types::Market;
 use crate::state::{DeploymentState, OrderKey, PositionKey};
 

@@ -57,6 +57,7 @@ async fn thin(backend: &Arc<Backend>) -> (Client, BackendSource) {
         book: Address::repeat_byte(0xb0),
         router: Address::repeat_byte(0xa0),
         broker_factory: None,
+        flip_factory: None,
         weth: None,
         fee_on_transfer: BTreeSet::new(),
     };
@@ -287,6 +288,7 @@ async fn a_thick_build_asked_above_the_followed_state_is_not_synced() {
         book: meta.book,
         router: meta.config.router.unwrap(),
         broker_factory: meta.config.broker_factory,
+        flip_factory: meta.config.flip_factory,
         weth: None,
         fee_on_transfer: BTreeSet::new(),
     };

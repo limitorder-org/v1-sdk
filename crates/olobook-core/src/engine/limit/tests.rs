@@ -350,6 +350,46 @@ fn a_take_then_rest_through_a_clone_rests_the_clones_order() {
     );
 }
 
+/// Spec: TRANSACTIONS 3 ("Position", "A clone's Flip to Make pairs": the clone's `place` and the rest of its
+/// `takeThenRest` land at no position that a live pair of its strategy names, an empty leg's too; "The probes" end
+/// before the first such position); OLO_INDEXING 3 (a place's probes are flags bits 4-7, at most 15; a rest's are mode
+/// bits 4-6, at most 7), 6 (up to 8 probes; a free used position first)
+#[test]
+fn a_clones_place_and_its_rest_keep_clear_of_its_pairs_empty_legs() {
+    let mut chain = hosting(50);
+    let five = u(5_000_000_000_000);
+    rest(&mut chain, bob(), ASK, false, five, 1);
+    chain.ok(&[vec![pool_warmed(market_key(1, 1), 100, 4)]]);
+    // Bids of the clone's at P 2.33467 and an ask at 2.35567, none of them resting now.
+    let (bid, ask) = (
+        (BID - 1_000, U256::ZERO, 102),
+        (ASK + 1_000, U256::ZERO, 90),
+    );
+    host(&mut chain, 1, 1, bid, ask);
+    let view = Overlay::new(&chain.state);
+    let landings = |tick: u32| {
+        let mut seen: Vec<(u32, u8)> = (0..60)
+            .map(|seed| {
+                let req = LimitRequest {
+                    maker: clone(),
+                    seed,
+                    ..request(true, 1_000_000, tick, false)
+                };
+                match limit(&view, &req).unwrap() {
+                    LimitPlan::Place { params, .. } => (params.pos.0, params.flags >> 4),
+                    LimitPlan::TakeThenRest(plan) => (plan.params.pos.0, plan.params.mode >> 4 & 7),
+                }
+            })
+            .collect();
+        seen.sort_unstable();
+        seen.dedup();
+        seen
+    };
+    // A place below the ask, then a bid at it, which takes and rests.
+    assert_eq!(landings(BID), vec![(100, 1), (101, 0), (103, 8)]);
+    assert_eq!(landings(ASK), vec![(100, 1), (101, 0), (103, 7)]);
+}
+
 /// Spec: TRANSACTIONS 3 ("Which takes": a LIMIT GTC that crosses is picked by price alone, since an order passed over
 /// would lie crossed behind its rest)
 #[test]

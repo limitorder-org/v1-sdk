@@ -464,6 +464,7 @@ fn built(
         estimated: planned.estimated,
         crosses: None,
         expected_order: None,
+        expected_pair: None,
     }
 }
 

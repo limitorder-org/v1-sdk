@@ -91,6 +91,31 @@ pub fn pair_leg<'a>(
         })
 }
 
+/// The live pair the pool order at `key` is a leg of, and whether its bid leg, as `clone`'s FlipStrategy takes it for one
+/// (TRANSACTIONS 3, "Amending a leg"; EVENTS.md 5.6): the pair its position is bound to, the order that pair's
+/// [`pair_leg`] on one side, in the market's current version. None for any other order, whatever pair it was placed for:
+/// one whose pair has ended or names another position, one at another tick or on the other side, one in a position no
+/// leg rested in, one of an older version.
+pub fn leg_at(
+    state: &DeploymentState,
+    clone: Address,
+    key: PositionKey,
+) -> Option<(&FlipPair, bool)> {
+    let (market, version, pos) = key;
+    let book = state.book();
+    if book.market(market)?.current_version != version {
+        return None;
+    }
+    let strategy = book.broker(clone)?.strategy?;
+    // A live pair bound in the market's current version is in that version: a strategy moves a pair only into the
+    // current one, and never to another market.
+    let pair_id = book.binding((strategy, market, version, pos))?;
+    let pair = book.flip_pair((strategy, pair_id))?;
+    let is_bid = book.position(key)?.is_bid;
+    let at = if is_bid { pair.bid_pos } else { pair.ask_pos };
+    (at == pos && pair_leg(state, pair, clone, is_bid).is_some()).then_some((pair, is_bid))
+}
+
 /// Whether a leg goes on its own (ALGORITHMS.md 7.3 condition 3): `unclaimed > 0`, and `open` 0 or `unclaimed` at
 /// least the policy's `minEligibleFilled`.
 fn goes(leg: &PoolOrder, min_eligible: U256) -> bool {

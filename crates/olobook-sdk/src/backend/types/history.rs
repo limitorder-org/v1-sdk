@@ -9,7 +9,7 @@ use olobook_core::protocol::intent::Side;
 use serde_json::Value;
 
 use super::orders::{OrderName, OwnTake, side};
-use super::{amount_or_null, owned, small, small_or_null};
+use super::{amount_or_null, order_list_of, owned, small, small_or_null};
 use crate::wire::{self, WireError};
 
 /// What a wallet's read looks at (BACKEND_API 4.4, 5.4): one market, or a pair's markets.
@@ -300,6 +300,9 @@ pub enum HistoryEvent {
         quote: Option<U256>,
         /// This fill's rebate, quote wei.
         rebate: U256,
+        /// The order's Flip to Make pair, as [`Order::order_list_id`](super::Order::order_list_id) names it; none for
+        /// any other order, and for every one where the API is from before the field.
+        order_list_id: Option<String>,
     },
     /// `claim`: a claim of one of its orders.
     #[non_exhaustive]
@@ -312,6 +315,9 @@ pub enum HistoryEvent {
         quote: Option<U256>,
         /// The maker part it was paid, quote wei.
         rebate: U256,
+        /// The order's Flip to Make pair, as [`Order::order_list_id`](super::Order::order_list_id) names it; none for
+        /// any other order, and for every one where the API is from before the field.
+        order_list_id: Option<String>,
     },
     /// `cancel`: a cancel of one of its orders.
     #[non_exhaustive]
@@ -322,6 +328,9 @@ pub enum HistoryEvent {
         base: Option<U256>,
         /// The quote it refunded.
         quote: Option<U256>,
+        /// The order's Flip to Make pair, as [`Order::order_list_id`](super::Order::order_list_id) names it; none for
+        /// any other order, and for every one where the API is from before the field.
+        order_list_id: Option<String>,
     },
     /// `market`: a take of its own, not through the router.
     #[non_exhaustive]
@@ -372,17 +381,20 @@ impl HistoryEvent {
                 base: base()?,
                 quote: quote()?,
                 rebate: wire::amount(v, "rebate")?,
+                order_list_id: order_list_of(v)?,
             }),
             "claim" => Ok(Self::Claim {
                 order: HistoryOrder::read(v)?,
                 base: base()?,
                 quote: quote()?,
                 rebate: wire::amount(v, "rebate")?,
+                order_list_id: order_list_of(v)?,
             }),
             "cancel" => Ok(Self::Cancel {
                 order: HistoryOrder::read(v)?,
                 base: base()?,
                 quote: quote()?,
+                order_list_id: order_list_of(v)?,
             }),
             "market" => Ok(Self::Market {
                 side: side(v, "side")?,

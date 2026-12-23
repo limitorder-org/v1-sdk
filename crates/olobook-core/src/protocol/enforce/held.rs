@@ -121,7 +121,8 @@ pub(crate) enum Underived {
     Arithmetic(ArithmeticError),
     /// A call no row of TRANSACTIONS 2 builds in v1, or a take list naming nothing.
     Form(&'static str),
-    /// An amend of a pool order whose side the caller does not know: its params do not carry it.
+    /// An amend of a pool order whose side the caller does not know: a modify's params do not carry it, and an
+    /// `amendPair` names both.
     Side,
 }
 
@@ -131,7 +132,12 @@ impl From<ArithmeticError> for Underived {
     }
 }
 
-/// What the chain holds of `call`; `order_side` an amended pool order's side, which its params do not carry.
+/// What the chain holds of `call`; `order_side` an amended pool order's side, which a modify's params do not carry. An
+/// `amendPair` spends the whole new escrow of that side (TRANSACTIONS 2, "Bounds"): its flip pays from the pair's own
+/// fills, and the other side, its tick and amount kept, pays nothing. The spend here does not count what that side can
+/// pay when another transaction has changed its tick by inclusion and the call puts it back: the calldata does not hold
+/// what rests there (3, "Amending a leg"). An amount of 0 on the order's own side keeps what rests, so no spend is
+/// derived from it either: the amount is always written.
 pub(crate) fn enforced(call: &Call, order_side: Option<bool>) -> Result<Held, Underived> {
     match call {
         Call::Router(router) => {
@@ -167,6 +173,17 @@ pub(crate) fn enforced(call: &Call, order_side: Option<bool>) -> Result<Held, Un
         )
         | Call::Broker(BrokerCall::ClaimToPlace { .. } | BrokerCall::RunBulk { .. }) => {
             Err(Underived::Form("an entry v1 does not build"))
+        }
+        Call::Strategy(amend) => {
+            let bid = order_side.ok_or(Underived::Side)?;
+            let (tick, amount) = amend.side(bid);
+            if amount.is_zero() {
+                return Err(Underived::Form("an amendPair without the order's amount"));
+            }
+            Ok(Held {
+                limit: Some((tick, bid)),
+                ..Held::spending(Spend::input(bid, escrow(amount, tick, bid)?))
+            })
         }
         Call::Approve { .. } => Err(Underived::Form("an approve")),
     }

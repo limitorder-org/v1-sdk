@@ -289,6 +289,44 @@ fn a_places_answer_names_the_order_it_would_make() {
     );
 }
 
+/// Spec: BACKEND_API 3.6 (`expectedPair`: for an amend of a Flip to Make leg, its pair as `main` would leave it at the
+/// view, `{ orderListId, bidTick, bidPrice, bidQty, askTick, askPrice, askQty }`, null for every other build), 1.2 (an
+/// `orderListId` is `"<clone>:<pairId>"`), 1.1 (a field that a service from before it does not write)
+#[test]
+fn a_legs_amend_shows_its_pair() {
+    let clone = format!("0x{}", "cc".repeat(20));
+    let pair = json!({
+        "orderListId": format!("{clone}:12"), "bidTick": 34_299_000, "bidPrice": "1.99", "bidQty": "1420000",
+        "askTick": 34_315_000, "askPrice": null, "askQty": "0",
+    });
+    let read = |value: Option<&Value>| {
+        let mut amend = build();
+        if let Some(value) = value {
+            amend["expectedPair"] = value.clone();
+        }
+        BuildResponse::read(&amend).map(|read| read.expected_pair)
+    };
+    let expected = ExpectedPair {
+        order_list_id: format!("{clone}:12"),
+        bid_tick: Tick(34_299_000),
+        bid_price: Some("1.99".into()),
+        bid_qty: U256::from(1_420_000u32),
+        ask_tick: Tick(34_315_000),
+        ask_price: None,
+        ask_qty: U256::ZERO,
+    };
+    assert_eq!(read(Some(&pair)), Ok(Some(expected.clone())));
+    assert_eq!(
+        read(Some(&grown(&pair, &[]))).map(|p| p.unwrap()),
+        Ok(expected)
+    );
+    assert_eq!(read(Some(&json!(null))), Ok(None));
+    assert_eq!(read(None), Ok(None));
+    for field in pair.as_object().unwrap().keys() {
+        refused_without(&pair, field, |pair| read(Some(pair)));
+    }
+}
+
 /// Spec: BACKEND_API 3.6 (`simulation`: `failed`, the index of the first transaction that did not succeed, null when
 /// none was run; `revertReason`; `gasUsed` null unless `ok`; `insufficientBalance`, when not `ok`, each token of which
 /// `from` holds less than `main` can pull, `[{ token, balance, required }]`, native ETH by its address, 1.2)

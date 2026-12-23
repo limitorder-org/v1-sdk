@@ -63,9 +63,9 @@ fn a_view_reads_its_four_fields() {
     refused_without(&view(), "time", BackendView::read);
 }
 
-/// Spec: BACKEND_API 1.1 (each chain of `/v1/info` lists `router`, `brokerFactory` and `weth` `{ address, tokenId }`,
-/// each null until the chain's state is loaded or where the deployment has none): the contracts are read where listed,
-/// none where null, and a chain without one of the three is refused by its name
+/// Spec: BACKEND_API 1.1 (each chain of `/v1/info` lists `router`, `brokerFactory`, `flipFactory` and `weth`
+/// `{ address, tokenId }`, each null until the chain's state is loaded or where the deployment has none): the contracts
+/// are read where listed, none where null, and a chain without one of the first two or of `weth` is refused by its name
 #[test]
 fn info_reads_each_chains_contracts_where_it_lists_them() {
     let body = |contracts: &Value| {
@@ -105,6 +105,18 @@ fn info_reads_each_chains_contracts_where_it_lists_them() {
     }
     let bad = json!({ "router": "not an address", "brokerFactory": null, "weth": null });
     assert_eq!(BackendInfo::read(&body(&bad)).unwrap_err().field, "router");
+    // `flipFactory`, null as the others; one that a service from before the field leaves out reads as none.
+    let flips = |value: Value| {
+        let mut listed = null.clone();
+        listed["flipFactory"] = value;
+        BackendInfo::read(&body(&listed)).map(|info| info.chains[0].flip_factory)
+    };
+    let factory = address!("00000000000000000000000000000000000000a4");
+    assert_eq!(flips(json!(format!("{factory:#x}"))), Ok(Some(factory)));
+    assert_eq!(flips(json!(null)), Ok(None));
+    assert_eq!(flips(json!("0xa4")).unwrap_err().field, "flipFactory");
+    let before = BackendInfo::read(&body(&null)).unwrap();
+    assert_eq!(before.chains[0].flip_factory, None);
 }
 
 /// Spec: BACKEND_API 1.1 (`GET /v1/info`: the backend's version, the chains, each chain's indexing service
@@ -130,6 +142,7 @@ fn info_reads_the_version_and_the_chains() {
                 reducer_version: 4,
                 router: None,
                 broker_factory: None,
+                flip_factory: None,
                 weth: None,
             },
             BackendChain {
@@ -140,6 +153,7 @@ fn info_reads_the_version_and_the_chains() {
                 reducer_version: 4,
                 router: None,
                 broker_factory: None,
+                flip_factory: None,
                 weth: None,
             },
         ]

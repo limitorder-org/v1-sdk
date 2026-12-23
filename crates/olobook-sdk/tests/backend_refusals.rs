@@ -228,7 +228,7 @@ fn the_mock_refuses_the_fields_the_api_does_not_take() {
         let refused = requests::refused_field(path, &body);
         assert_eq!(refused.as_deref(), Some(param), "{path} {body}");
     }
-    let whole = cancel(json!({ "release": "wallet", "sdkVersion": "0.7.0" }));
+    let whole = cancel(json!({ "release": "wallet", "sdkVersion": "0.8.0" }));
     assert_eq!(requests::refused_field("order/cancel/build", &whole), None);
 }
 

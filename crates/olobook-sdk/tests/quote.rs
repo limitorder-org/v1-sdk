@@ -49,6 +49,7 @@ fn config(book: Address, router: Address) -> ChainConfig {
         book,
         router,
         broker_factory: None,
+        flip_factory: None,
         weth: None,
         fee_on_transfer: BTreeSet::new(),
     }

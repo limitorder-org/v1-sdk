@@ -2,7 +2,10 @@
 
 The backend's public API: market data, quotes, transaction builds, orders, account reads and a WebSocket. It
 follows Binance spot's shape where the chain allows, and says where it cannot. Documents of this repository are named
-bare (TRANSACTIONS.md); `IS X.md` names `v1-indexing-service/docs/X.md`.
+bare (TRANSACTIONS.md); `IS X.md` names `v1-indexing-service/docs/X.md`, and OI is OLO_INDEXING, the book's
+specification, `v1-periphery/docs/OLO_INDEXING.md`. "core" before a function is the book's contracts, v1-core;
+olobook-core is the SDK's library of the book's rules. A **task** is one running instance of the backend: when several
+serve the API behind its one address, two requests of a client can reach two of them.
 
 ## 1. Conventions
 
@@ -19,25 +22,18 @@ bare (TRANSACTIONS.md); `IS X.md` names `v1-indexing-service/docs/X.md`.
   one, of the version that serves it: every path with its parameters, its body, its answers and its errors, for client
   generators and request checks. It gives their forms and this document their meaning; tests hold the two forms, the
   document's and the server's, equal in both directions. A WebSocket's messages are in 6 alone.
-- **Contracts, for discovery.** Each chain of `/v1/info` also lists the contracts its deployment follows: `router` and
-  `brokerFactory` (addresses), and `weth`, `{ address, tokenId }`: the router's WETH and the book's id of it. Each is
-  null until the chain's state is loaded, as `generation` is, and where the deployment has none (`weth` also while the
-  book has not registered the router's WETH). They are for an SDK's own configuration, which its caller writes once
-  and checks against the published addresses: an SDK's checks before signing hold every build to the addresses its
-  caller configured, never to this answer (TRANSACTIONS.md 5).
-- **The backend's version** in `/v1/info` is the release this task is: a variable of the image's environment, which
-  the image's build sets in its last step, so that every deployment of the image by its digest keeps it. A value that
-  is not a version refuses the start. The binary's `--version` prints the same.
-
-  | The task | `version` |
-  | --- | --- |
-  | a release's image, tag `vX.Y.Z` or `vX.Y.Z-PRE` | `X.Y.Z` or `X.Y.Z-PRE` |
-  | an image no release names (built on a pull request or `main`) | `0.0.0-dev+` and the commit's first 7 hex digits |
-  | an image built by hand without the version, or the binary run outside an image (`cargo run`, tests) | `0.0.0-dev` |
+- **Contracts, for discovery.** Each chain of `/v1/info` also lists the contracts its deployment follows: `router`,
+  `brokerFactory` and `flipFactory`, the FlipStrategyFactory (addresses), and `weth`, `{ address, tokenId }`: the
+  router's WETH and the book's id of it. Each is null until the chain's state is loaded, as `generation` is, and where
+  the deployment has none (`weth` also while the book has not registered the router's WETH). They are for an SDK's own
+  configuration, which its caller writes once and checks against the published addresses: an SDK's checks before signing
+  hold every build to the addresses its caller configured, never to this answer (TRANSACTIONS.md 5).
+- **The backend's version**, `version` in `/v1/info`, is the release that answers: `X.Y.Z`, or `X.Y.Z-PRE` for a
+  pre-release. A build that is no release says `0.0.0-dev`, alone or with `+` and its commit's first 7 hex digits.
 - No API keys: reads and builds use public chain data. Rate limits per source IP, stricter on builds.
 - **Builds are for current SDKs.** A thin SDK refuses to sign what its checks do not know (TRANSACTIONS.md 5), so a
   build in a form newer than the SDK that asked would stop at its signature. Every build body but a swap's, which no
-  SDK signs (3.7), may carry `sdkVersion`, the SDK's version as `major.minor.patch`; one below **0.7.0** is refused,
+  SDK signs (3.7), may carry `sdkVersion`, the SDK's version as `major.minor.patch`; one below **0.8.0** is refused,
   whatever the build (`400`, `-1100`, `details.param` `sdkVersion`), and its client upgrades. A body without
   `sdkVersion` comes from no SDK and gets the builds a current one gets. Reads take no version. A form that an SDK's
   checks must learn ships in the SDK first and in the backend after, whose lowest version then becomes that SDK's.
@@ -70,8 +66,11 @@ itself an order (4.3, a level's orders in 2), the five fields are the row's own,
 for `kind`, as parameters of its own.
 
 A pool order also has an id, `orderId` (above), which a request may give in place of its name. The id does not say its
-market, which the request names. One whose tag is none of that market's versions' at the view is an order of another
-market, and is refused (`400 -1100`, `details.param` `orderId`), never read as this market's order at its position.
+market, which the request names, and one whose tag is none of that market's versions' at the view is refused (`400
+-1100`, `details.param` `orderId`). That does not catch every id of another market: the tag is a version's number, fee
+and maker share, so two markets can have equal ids (OI 1.4). Such an id, sent with the wrong market, names the order at
+its position in that market, which can be another order of the caller's. A client keeps an order's `marketId` with its
+`orderId`.
 
 ### 1.3 Markets and symbols
 
@@ -80,8 +79,9 @@ market id order, a page at a time: up to `limit` markets (1 to 1,000, default 1,
 when it is given. `next` is the `after` of the next page, or null when no market follows. Each has:
 
 - `marketId`, `version` (current), `base` and `quote` (address, `tokenId`, the book's registry id of the token, symbol,
-  `name`, decimals; the name and symbol as the indexing service read them at the token's registration, null when
-  unreadable, IS SYNC.md 5.3);
+  `name`, decimals; the last three as the indexing service read them from the token, each null when unreadable or not
+  read yet, IS SYNC.md 5.3: one not read when the token was registered can come with a later block, and once read it
+  does not change);
 - `feePpm`, `makerBps`, `sigFigs`, `minQuote`, `tickSpacing`, `proprietary`: the current version's terms;
 - `symbol`, and `default` (boolean);
 - `versions`: every version of the market, oldest first, `{ version, feePpm, makerBps, time }`, its fee and maker share
@@ -98,14 +98,16 @@ each value null where the pair sets none. `listing` is null when the view holds 
 `book_settings` row), so a loaded chain's `exchangeInfo` gives the object.
 
 A **symbol** is `BASE-QUOTE`, from the tokens' symbols in upper case. When two of the chain's tokens share a symbol,
-each of them is written `SYMBOL.0xabcd`, with the first two bytes of its address; a token whose symbol is unknown
-(IS SYNC.md 5.3) is written by its whole address. A symbol is a name for people, not an identity: two pairs can still
-be written alike, by tokens of one symbol whose addresses begin with the same two bytes. A **pair** is its base token's
-address and its quote token's, in that order, and its **default market** is its non-proprietary market with the lowest
-id. A request's `symbol` names the pair whose markets are written with it, and that pair's default market; when the
-markets written with it are of more than one pair, the request is refused (`400 -1100`, `details.param` `marketId`),
-never read as one of them, and the client names the market by its id. Every request that takes `symbol` also takes
-`marketId`, and names its market by one of the two: both together are refused (`400 -1100`, `details.param` `symbol`).
+each of them is written `SYMBOL.0xabcd`, with the first two bytes of its address; a token whose symbol is null is
+written by its whole address. So a market's `symbol` is never null, but it can change: when a token's symbol is read
+after the market was listed, and when a later token has the same symbol. A client keeps a market by its `marketId`. A
+symbol is a name for people, not an identity: two pairs can still be written alike, by tokens of one
+symbol whose addresses begin with the same two bytes. A **pair** is its base token's address and its quote token's, in
+that order, and its **default market** is its non-proprietary market with the lowest id. A request's `symbol` names the
+pair whose markets are written with it, and that pair's default market; when the markets written with it are of more
+than one pair, the request is refused (`400 -1100`, `details.param` `marketId`), never read as one of them, and the
+client names the market by its id. Every request that takes `symbol` also takes `marketId`, and names its market by one
+of the two: both together are refused (`400 -1100`, `details.param` `symbol`).
 Proprietary markets appear only with `includeProprietary=true`: a request that does not say gets `false`, whatever
 the indexing service's own `include_proprietary` (IS CONFIG.md 4), and a read the backend passes on to the indexing
 service names `includeProprietary` explicitly, so that its default is this one.
@@ -121,7 +123,7 @@ The backend serves from its SDK's state, which follows the indexing service's st
   the job catches up), which places them; the view's block only bounds the indexing service's read from below
   (`minBlock` below; IS API.md 1.4);
 - `/v1/info`, `/v1/openapi.json` (1.1) and `/v1/ready` (1.7) are the task's, not one chain's state, and the
-  Telegram alerts' paths (`POST /v1/alerts/tg` and `POST /v1/alerts/tg/unlink`) the bot's;
+  Telegram alerts' paths (`POST /v1/alerts/tg` and `POST /v1/alerts/tg/unlink`, 5.5) the bot's;
 - an error's body (1.5).
 
 A WebSocket message carries its own `view` (6).
@@ -177,6 +179,9 @@ refusals of a take, OI 3) answers as follows. `the amount` is the request's amou
 | a deadline at or before the time of the view's block (TRANSACTIONS.md 3, "Deadline") | 400 -1100, `details.param` `deadline` |
 | nothing to cancel, amend or claim | 400 -2011 |
 | an order of a kind the request does not take: a sub-order for a claim (TRANSACTIONS.md 3, "A batch claim names its slot"), a slot for an amend or a cancel | 400 -1100, `details.param` `order.kind` |
+| an amend (3.6) to a tick that is no maker tick; of a Flip to Make leg, to one that leaves its pair's bid not below its ask | 400 -1100, `details.param` `tick` or `price`, the one given |
+| an amend to a `quantity` worth less than `minQuote` at its new tick, be it what the order rests already; of a Flip to Make leg, to one above 2^112 − 1 | 400 -1100, `details.param` `quantity` |
+| an amend of a Flip to Make leg whose strategy cannot act: the clone is paused, or the strategy's seat on it is missing, expired, or without an action or the market the call needs; `msg` says which | 400 -1100, `details.param` `via` |
 | a `recipient` on a request that reads none, or one the router refuses (TRANSACTIONS.md 3, "Recipient") | 400 -1100, `details.param` `recipient` |
 | a `maxFlips` on a request that reads none, or one above 64 (3.3) | 400 -1100, `details.param` `maxFlips` |
 | a `version` on a LIMIT_MAKER, which never takes (3.6) | 400 -1100, `details.param` `version` |
@@ -184,12 +189,14 @@ refusals of a take, OI 3) answers as follows. `the amount` is the request's amou
 | a market the view does not hold | 404 -1121 |
 | a version the view does not hold; an amend of an order whose version is not the market's current one (`MarketFrozen`); a rest whose market word is not its market's current one (`UnknownMarket`) | 400 -1100, `details.param` `version`; for an order's version `order.version`, or `orderId` when that names it, its tag none of the market's versions' (1.2) |
 | no order the request could fill; an exact output the book cannot meet, the book's `FokNotFilled`; a swap's `amountIn` that the best take does not spend (3.7) | 400 -2020, `details.param` the amount |
+| an order that a ladder rests at a tick that is no maker tick, or whose `quantity` is worth less than `minQuote` there | 400 -1100, `details.param` `orders` |
 | an amount worth less than `minQuote` at its tick, or less than one whole unit of the best order it could fill and of those at most 100 bps worse; FOK's tolerance past 2^77 − 1; an amount at the `AmountOverflow` threshold; the book's `ZeroSize`, `AmountOverflow` and `SellBelowFee` | 400 -1100, `details.param` the amount |
-| a rest at a tick that is no maker tick (`TickOutOfRange`) | 400 -1100, `details.param` `limitTick` |
+| an `order/build` that rests at a tick that is no maker tick (`TickOutOfRange`) | 400 -1100, `details.param` `limitTick` |
 | no free position for a place; every position a rest probes busy (`SlotBusy`): the view's state, which a later block may change | 503 -1001 |
 | arithmetic past the book's bounds; a mode bit the entry does not take (`BadFlags`): the backend's fault | 500 -1000 |
 
-A `500` or a `503` is logged with its chain, its block and its cause; the response carries none of them.
+A `503` names its cause in `details.reason`; a `500` names none, and its `details` is null. The backend logs both with
+their chain, their block and their cause.
 
 ### 1.6 Lists
 
@@ -285,8 +292,10 @@ for a wallet (`via` none), or the clone's entry of the same intent for `via` a c
 | `LIMIT` | `GTC` | `wallet`, `book_only`, `book_then_wallet` (a clone: not `wallet`) | none or a clone | one market | `place` when it does not cross at the view, `takeThenRest` when it does (TRANSACTIONS.md 3, "Crossing") | yes: what does not fill rests at the limit |
 | `LIMIT_MAKER` | `GTC` | as `LIMIT GTC` | none or a clone | one market | `place`; refused with `-2010` when it would cross at the view (TRANSACTIONS.md 3, "Crossing") | yes: all of it |
 
-- **`MARKET`** is a take with the user's confirmed limit (3.5); without `timeInForce` it is `IOC` for an exact-in
-  request and `FOK` for an exact-out one (3.2).
+- **`MARKET`** is a take with the user's confirmed limit (3.5).
+- **Without `timeInForce`**, a `MARKET` is `IOC` for an exact-in request and `FOK` for an exact-out one (3.2), and a
+  `LIMIT_MAKER` is `GTC`, the only one it takes. A `LIMIT` has no default: without it, it is refused (`400 -1100`,
+  `details.param` `timeInForce`).
 - **Exact out is `FOK`.** A take that fixes its output (buy `quantity`, sell `quoteOrderQty`) is built only with
   `FOK`: with `IOC` a partial fill delivers less than the target, which the router's `amountOut ≥ X` refuses (3.5).
 - **`IOC` and `FOK` never rest.** A `LIMIT` with `IOC` or `FOK` is a take whose every list entry is within the limit
@@ -440,7 +449,7 @@ and refuses a bound it does not read (`-1013`), never builds as if it were not g
 | Bound | Rows | What the SDK checks in the calldata |
 | --- | --- | --- |
 | `limitTick` (or `price`) | every take | every list entry's tick within it; a rest at it |
-| `maxIn` (token wei) | required on the router rows and an amend; optional on a book take, a `LIMIT` and a deposit (TRANSACTIONS.md 1) | the most the call can spend, from the wallet and the book account alike, `≤ maxIn`: the router's `amountIn`, else the bound TRANSACTIONS.md 2 derives from the calldata |
+| `maxIn` (token wei) | required on the router rows and an amend; optional on a book take, a `LIMIT` and a deposit (TRANSACTIONS.md 1) | the most the call can spend, from the wallet and the book account alike, `≤ maxIn`: the router's `amountIn`, else the bound TRANSACTIONS.md 2 derives from the calldata; not in it: a Flip to Make pair's other leg put back at its tick by an amend (3.6) |
 | `minOut` (token wei) | required on the router rows; optional on a book take | the least the call receives `≥ minOut`: the router's `amountOut`, and `≥ X` for an exact-out request; a book take's FOK in the output's unit or the ticks' bound (TRANSACTIONS.md 2) |
 | `deadline` (unix seconds) | optional, the router rows only | the router's deadline in the future and at most it |
 | `maxExtraOut` | exact out: buy `quantity`, sell `quoteOrderQty` (FOK, 3.1) | `X ≤ A ≤ X + maxExtraOut` and `maxLeft ≤ A − X` (a buy's `maxLeft = A − X`) |
@@ -475,8 +484,8 @@ What a user builds after confirming the bounds of 3.5: every build but the swap 
 
 | Endpoint | Body |
 | --- | --- |
-| `POST order/build` | `from`, the market, `side`, `type`, `timeInForce`, the amount (`quantity` or `quoteOrderQty`, 3.2), `limitTick` or `price` (required for every take and every `LIMIT`), `version` (required for every take, and for a `LIMIT GTC` that crosses at the view, whose fills are a take: the quote's, 3.4; refused on a `LIMIT_MAKER`), `maxIn` and `minOut` (required on the router rows), `maxExtraOut`, `maxUnspent` or `maxUnsold` (required where 3.5 lists them), `funding`, `deadline`, `via` (a clone of `from`, or none), `approval` (`exact` or `unlimited`); on the router rows only, `recipient` (an address, default `from`: who receives the output, 3.1), `maxFlips` (3.3), `nativeIn` and `nativeOut` (booleans, default false: the WETH side paid in as native ETH, `msg.value` the router's `amountIn`, or paid out as native ETH, TRANSACTIONS.md 2, 5) |
-| `POST order/amend/build` | `from`, the market, the order, its new `tick` or `price`, its new `quantity`, `funding`, `maxIn` (required), `via` |
+| `POST order/build` | `from`, the market, `side`, `type`, `timeInForce` (required for a `LIMIT`; the others' defaults: 3.1), the amount (`quantity` or `quoteOrderQty`, 3.2), `limitTick` or `price` (required for every take and every `LIMIT`), `version` (required for every take, and for a `LIMIT GTC` that crosses at the view, whose fills are a take: the quote's, 3.4; refused on a `LIMIT_MAKER`), `maxIn` and `minOut` (required on the router rows), `maxExtraOut`, `maxUnspent` or `maxUnsold` (required where 3.5 lists them), `funding`, `deadline`, `via` (a clone of `from`, or none), `approval` (`exact` or `unlimited`); on the router rows only, `recipient` (an address, default `from`: who receives the output, 3.1), `maxFlips` (3.3), `nativeIn` and `nativeOut` (booleans, default false: the WETH side paid in as native ETH, `msg.value` the router's `amountIn`, or paid out as native ETH, TRANSACTIONS.md 2, 5) |
+| `POST order/amend/build` | `from`, the market, the order, its new `tick` or `price`, `quantity` (what it rests after the amend, not its total: below), `funding`, `maxIn` (required), `via` |
 | `POST order/cancel/build`, `POST order/claim/build` | `from`, the market, the order, `release` (where what it frees goes: `book`, the default, the book account, which is the clone's with `via`; or `wallet`), `via` |
 | `POST ladder/build` | `from`, the market, `slot`, `orders` (four entries by index, each `{ side, tick, quantity }` or null), `mask` (a number 0 to 15, bit i is index i: the indices the ladder's call acts on, required for a modify: TRANSACTIONS.md 3, "Ladders"), `funding`, `via` |
 | `POST account/deposit/build` | `from`, `token` (the token's address), `amount` (above 0), `via` (a clone of `from`, or none), `approval` (`exact` or `unlimited`) |
@@ -505,6 +514,44 @@ A body's own `version` is in `order/build` alone, the version its take fills: an
 `LIMIT_MAKER`, which never takes, is refused with one (`400 -1100`, `details.param` `version`). A `LIMIT GTC` may give
 one whether or not it crosses, since only the view tells, and it is read when it does. An amend's `price` is its new
 price.
+
+**An amend's `quantity`** is what the order rests after the amend, base wei, and not its total. Unlike the new quantity
+of Binance's amend, it does not count what has filled: an order of 10 that has filled 4, amended to `quantity` 8, rests
+8, and its `origQty` is then 12 (4.3). It rests that much whatever has filled by inclusion, so what fills between the
+view and the amend's inclusion comes on top.
+
+**What rests is rounded down.** The book stores a resting amount below 2^30 base wei as it is, and of a larger one the
+first 9 or 10 significant digits (`toUnits`, OI 1.2); it takes nothing for what it drops. So an order, an amend or a
+ladder can rest a little less than the `quantity` sent, and an `origQty` be below it.
+
+**An amend that changes nothing**, its tick and stored amount the order's own and no unclaimed fill left for it to pay,
+is built and reverts on the chain (`NoChange`), as `simulation` tells. A Flip to Make leg's with `quantity` exactly what
+the leg rests succeeds: the strategy makes no call to the book for it.
+
+**An amend of a Flip to Make leg** keeps the order in its pair (4.5). The request is the same; `main` calls `amendPair`
+on the FlipStrategy of the clone `via`. An order is a leg when that strategy takes it for one at the view, however it
+was placed (TRANSACTIONS.md 3, "Amending a leg"). `openOrderList` lists each live pair's legs (4.5); an order's own
+`orderListId` does not tell (4.3). Any other order is amended alone, also one whose `orderListId` names an ended pair.
+
+- `main` first flips the pair's unclaimed fills, at the pair's ticks as they are, then rests the order at its new tick
+  with `quantity`, rounded down as any resting amount is (above). The other leg keeps its tick, and rests what it holds
+  after the flip. A fill too small to add a stored unit to the leg it would flip into, or to rest there, does not flip:
+  the order's own such fill is paid to the clone's book account.
+- Fills of the other leg flip into the order, and `quantity` counts them: what they bring above it goes to the clone's
+  book account and leaves the pair. To keep it all in the pair, send what the order rests (`origQty − executedQty`,
+  4.3) and what the flip adds, the `quantity` of the pair's `pending` on the order's side (4.5). An amend also flips
+  fills that `pending` leaves out, those below the policy's minimum or of a disabled policy: they are in the other
+  leg's `claimable` (4.3).
+- An order that has filled whole by inclusion, or that another transaction cancelled or moved out of the pair, is
+  rested again with `quantity`, paid as a new order is, within `maxIn`.
+- The pair's bid stays below its ask (1.5). To move both legs up, amend the ask first; to move both down, the bid.
+- Amend one leg of a pair at a time. `main` names both of the pair's ticks, so an amend built before another of the
+  same pair is included can put the other leg back at its old tick: build the next once the last is included. Putting it
+  back can take its token from the clone's book account and then, with `book_then_wallet`, from the wallet, up to the
+  wallet's allowance to the clone, and `maxIn` does not count it.
+
+A cancel or a claim of a leg acts on that order alone, and its pair stays live. After a cancel, the next flip of the
+other leg's fills rests the leg again at the pair's tick. Claimed fills do not flip.
 
 **A ladder's** `side` is `BUY` or `SELL`, its `quantity` an amount (1.2). The backend picks its call (post, modify or
 cancel) from the slot's state at the view, as TRANSACTIONS.md 3, "Ladders", says: a modify only for a request whose
@@ -547,6 +594,9 @@ Each answers:
   false in any answer to a `LIMIT_MAKER`, which crossing refuses (`-2010`); null for every other build;
 - `expectedOrder`: for a `place`, the name (1.2) of the order it would make at the view: the market's current version
   and the position the build picked (OI 6, "Picking a position"), neither a promise (below); null for every other build;
+- `expectedPair`: for an amend of a Flip to Make leg, its pair as `main` would leave it at the view, no promise either:
+  `{ orderListId, bidTick, bidPrice, bidQty, askTick, askPrice, askQty }`, as a `pair_updated` of `GET history` names
+  them (4.4), `bidQty` and `askQty` what each leg would rest, `"0"` for an empty one; null for every other build;
 - `simulation` (TRANSACTIONS.md 3, "Simulation"): what `transactions` did when all of them ran in order, each on what
   the ones before it left, on the state of the view's block. An approval still to be sent therefore does not keep
   `main` from being tried. `{ ok, block, failed, revertReason, gasUsed, insufficientBalance }`:
@@ -764,6 +814,7 @@ entry it called:
 | book `take`, router `swap`, router `swapRoute` of one hop (3.3) | `Take`s, none when nothing filled | `FILLED` when the amount is filled to its unit, else `EXPIRED` (IOC: the rest was not taken), with the fills. The amount is filled to its unit when what the take left, in the amount's unit, is at most its `maxLeft` (0 without FOK); in quote mode what it left is the budget not spent, and it is filled to its unit when one more unit of the last order it filled would pass the budget |
 | `takeThenRest` | `Take` (none when nothing filled), then `Placed` when a rest was placed | `PARTIALLY_FILLED` with a rest order id; `NEW` with a `Placed` and no `Take` (nothing filled, all of it rests); `FILLED` with no `Placed`; `EXPIRED` with no `Placed` when the remainder was worth less than `minQuote` at the limit and stayed with the user (core `takeThenRest`, `_restsAt`) |
 | `modify`, clone `amend` | `Claimed` (when fills were paid), `Modified` | `PARTIALLY_FILLED` when the call paid fills (a `Claimed`), else `NEW`; the order as modified |
+| strategy `amendPair` | per leg whose fills flip, its `Claimed`, then the other leg's `Modified` or `Placed` and a `Flipped`; the order's `Modified`, or its `Placed` when the leg was empty, neither when it rests as asked already; `PairSet`, last | `PARTIALLY_FILLED` when the call paid fills of the order (a `Claimed` of it), else `NEW`; the order at the position and tick `PairSet` gives its side, resting the call's quantity as the book stores it. A leg placed again may take another position, and has then another order id |
 | `cancel`, `claim` | `Claimed`, `Cancelled` | `CANCELED`, or the order as claimed |
 | `manageBatchSubs`, clone `manageBatch` | `BatchUpdated` | each sub-order by its index (IS EVENTS.md 4.12) |
 | `multicall`, clone `runBulk` | not read in v1 | none: v1 builds no `multicall` or `runBulk` and reads no outcome of one, as an SDK signs neither (TRANSACTIONS.md 2, "Not built in v1"); a clone's `depositToBook`, which calls the book's `multicall`, is read below |
@@ -805,11 +856,11 @@ view (`minBlock`, IS API.md 1.4), and carries `asOfBlock`, the block it read at.
   asOfBlock, trades, next }`. `limit` counts the indexing service's history rows: a swap's row is one trade per take
   (below), so a page may hold more than `limit` trades; `next` is the service's cursor, passed on as it is. A fill of
   its order is `{ id: "<block>.<logIndex>.<subIndex>", isMaker: true, isBuyer (its order is a bid), marketId, price,
-  tick, base, quote, rebate, time, tx, order, version }`, `order` the order's name (1.2); a take of its own, a market
-  order or each of a swap's takes (of the market, when one is named), is `{ id: "<block>.<logIndex>", isMaker: false,
-  isBuyer, marketId, averagePrice (its quote / base before the fee, 1.2), firstPrice, firstTick, lastPrice, lastTick,
-  base, quote, fee, time, tx, version }`. `version` is the market's version the fill or the take filled (IS API.md
-  6.3).
+  tick, base, quote, rebate, time, tx, order, orderListId, version }`, `order` the order's name (1.2) and `orderListId`
+  the order's, as below; a take of its own, a market order or each of a swap's takes (of the market, when one is
+  named), is `{ id: "<block>.<logIndex>", isMaker: false, isBuyer, marketId, averagePrice (its quote / base before the
+  fee, 1.2), firstPrice, firstTick, lastPrice, lastTick, base, quote, fee, time, tx, version }`. `version` is the
+  market's version the fill or the take filled (IS API.md 6.3).
 
 An order's fields follow Binance's where they exist:
 
@@ -821,14 +872,14 @@ An order's fields follow Binance's where they exist:
 | `side` | `BUY` for a bid, `SELL` for an ask |
 | `type`, `timeInForce` | `LIMIT` and `GTC`, a resting order's, whatever request placed it: the chain does not say whether a place was a `LIMIT_MAKER` |
 | `price`, `tick` | its current tick and its price (1.2) |
-| `origQty`, `executedQty` | its filled total and the amount it holds open (now while it is open; just before it closed once closed), and its filled total, base wei: `origQty − executedQty` is what still rests, after a modify too, as Binance's amend sets `origQty`. `origQty` is null for a closed order that closed before the indexing service's history begins (`meta.historyFrom`, IS API.md 1.3) or in a month of history it has dropped: it no longer holds the row that closed the order, so the open amount then is not known (IS API.md 3.1 `closed.open`), and no other amount stands in for it |
+| `origQty`, `executedQty` | its filled total and the amount it holds open (now while it is open; just before it closed once closed), and its filled total, base wei: `origQty − executedQty` is what still rests, as the book stores it (3.6, "What rests is rounded down"), after an amend too: it leaves `executedQty` as it is, and `origQty` becomes that and what the order now rests (3.6, "An amend's `quantity`"). `origQty` is null for a closed order that closed before the indexing service's history begins (`meta.historyFrom`, IS API.md 1.3) or in a month of history it has dropped: it no longer holds the row that closed the order, so the open amount then is not known (IS API.md 3.1 `closed.open`), and no other amount stands in for it |
 | `status` | `NEW` (open), `PARTIALLY_FILLED`, `FILLED` (filled, claimed or settled), `CANCELED` |
 | `claimable` | the base filled and not claimed yet (IS API.md 3.1 `unclaimed`) |
 | `time`, `closedTime` | its creation's block time; its close's, null while it is open |
 | `tx` | its creation's transaction |
 | `maker` | the account holding it: the wallet or one of its Broker clones (IS API.md 3.1) |
 | `flipPending` | a flip of its pair would claim its fill now (IS ALGORITHMS.md 7.3); false for an order that is no Flip to Make leg |
-| `orderListId` | a live Flip to Make pair's leg's pair, `"<clone>:<pairId>"` (IS API.md 3.1 `pair`); null for any other order |
+| `orderListId` | the Flip to Make pair the order was placed for, `"<clone>:<pairId>"` (IS API.md 3.1 `pair`), whether the order is open or closed and whether the pair is still live; null for any other order. The legs of the live pairs are the `orders` of `openOrderList` (4.5) |
 
 ### 4.4 GET history
 
@@ -847,9 +898,9 @@ kind; an amount is wei, base or quote as named; `base` and `quote` are null wher
 
 | `kind` | What | Its fields |
 | --- | --- | --- |
-| `fill` | a fill of one of its orders | `order` (its name, 1.2), `side`, `tick`, `price`, `base`, `quote`, `rebate` (this fill's, quote wei) |
-| `claim` | a claim of one of its orders | `order`, `side`, `tick`, `price`, `base` and `quote` (what it received), `rebate` (the maker part it was paid) |
-| `cancel` | a cancel of one of its orders | `order`, `side`, `tick`, `price`, `base` and `quote` (what it refunded) |
+| `fill` | a fill of one of its orders | `order` (its name, 1.2), `orderListId` (the order's, 4.3), `side`, `tick`, `price`, `base`, `quote`, `rebate` (this fill's, quote wei) |
+| `claim` | a claim of one of its orders | `order`, `orderListId`, `side`, `tick`, `price`, `base` and `quote` (what it received), `rebate` (the maker part it was paid) |
+| `cancel` | a cancel of one of its orders | `order`, `orderListId`, `side`, `tick`, `price`, `base` and `quote` (what it refunded) |
 | `market` | a take of its own, not through the router | `side` (the take's), `base`, `quote`, `fee`, `take`: the take as `myTrades` writes one (4.3) |
 | `swap` | a swap of its own through the router, at its last take | `swap: { sender, flowsKnown, tokenIn, amountIn, payer, tokenOut, amountOut, recipient, takes }`, the indexing service's (each side's fields null when not determined), `takes` each as `myTrades` writes a take. A side paid in native ETH has the native token's address (1.2) as its token, and its `payer` or `recipient` is null, since no log names it |
 | `flip` | a flip that grew a leg of one of its Flip to Make pairs | `order` (the leg), `orderListId` (`"<clone>:<pairId>"`, 4.3), `side`, `tick` and `price` (the leg's), `fromVersion` (the version its fills were in), `quantity` (what the flip added to the leg, base), `legQty` (the leg's stored amount after it, base), `roundTrip` |
@@ -873,7 +924,8 @@ list of its two legs:
 - `orders`: its legs that hold an order, the bid's first, each an order of 4.3 with `storedQty`, the amount its latest
   placement, modify or flip stored, base wei (IS ALGORITHMS.md 11.5: `storedQty − (origQty − executedQty)` is what its
   fills took since it last grew), null when the indexing service no longer holds that row; an empty leg is absent, its
-  tick still given above;
+  tick still given above. An order the clone placed itself where a leg had rested and left, on its side at its tick, is
+  listed as that leg, with its own `orderListId` null (4.3);
 - `flips: { bid, ask }`, the flips that grew each leg over the pair's life, and `roundTrips` (IS ALGORITHMS.md 11.4);
   `roundTrips24h`, its round trips of the last 24 hours, null when the indexing service's history does not cover them;
 - `hostedTime`, `hostedTx` and `hostedQty: { bid, ask }`: its hosting, and its legs' amounts right after it (base wei),
@@ -894,9 +946,11 @@ service's Flip to Make pairs could not be read`.
 
 `address` (a wallet); `tokens` (optional): 1 to 100 token addresses, separated by commas. Answers `{ view, address,
 asOfBlock, balances }`, one row per token, by token id. Without `tokens`, the rows are every token the indexing service
-lists for the wallet (IS API.md 6.1), and the tokens of the deployment's markets, the first 1,000 by token id. With
-`tokens`, they are the tokens named; one that is neither a market's nor listed for the wallet is refused (`400 -1100`,
-`details.param` `tokens`). A row:
+lists for the wallet (IS API.md 6.1), and the tokens of the deployment's markets, the first 1,000 by token id. The
+indexing service lists the tokens in which the wallet or one of its Broker clones has a book account, at a balance of 0
+too, and both tokens of the market of each order of theirs that is open or has fills to claim. A token that the wallet
+holds and no market trades has no row. With `tokens`, the rows are the tokens named; one that is neither a market's nor
+listed for the wallet is refused (`400 -1100`, `details.param` `tokens`). A row:
 
 - `tokenId`, `token`, `symbol` (1.3);
 - `wallet`: the ERC-20 `balanceOf`, `{ amount, block, hash }`, read through the agreeing providers at the view's block
@@ -949,10 +1003,10 @@ next page, or null when no clone follows. A clone created between the reads of t
 - `strategy`: its FlipStrategy, `{ address, enabled, minEligibleFilled }` (the policy's switch and the least fill a
   flip takes, base wei), or null;
 - `delegates`: each seat, `{ who, expiry, actions, allMarkets, retired, markets }`: when the seat ends (unix
-  milliseconds; a seat ends once the block time reaches it, so `view.time` tells whether it has; an expiry past u64::MAX
-  milliseconds, as a seat that never ends has at 2^64 − 1 seconds, is written as u64::MAX, `18446744073709551615`), its
-  action bits, whether it acts in every market, whether it was retired, and the markets it is allowed or refused
-  (`{ "<marketId>": bool }`).
+  milliseconds, an unsigned 64-bit integer; a seat ends once the block time reaches it, so `view.time` tells whether it
+  has; an expiry past 2^64 − 1 milliseconds, as a seat that never ends has at 2^64 − 1 seconds, is written as 2^64 − 1,
+  `18446744073709551615`, which neither a signed 64-bit integer nor a JavaScript number holds), its action bits, whether
+  it acts in every market, whether it was retired, and the markets it is allowed or refused (`{ "<marketId>": bool }`).
 
 When the indexing service cannot be read, the request answers `503 -1001` (1.5), `details.reason` `the indexing
 service's Broker clones could not be read`.
@@ -969,9 +1023,9 @@ indexing service's (IS API.md 6.4), read at or above the task's view (IS API.md 
 openOrders, openValue, summary, lifetime, unclaimed, unclaimedComplete, rows, next }`
 
 - **The last 24 hours** (IS ALGORITHMS.md 6, 8, 9): `apr`, `rebate24h` × 365 over `avgLiquidity24h`, a decimal string
-  of 8 places, null when not computed; `rebate24h`, quote wei; `avgLiquidity24h`, quote wei, the mean value of its book
-  orders and its JIT orders (IS ALGORITHMS.md 9: a whole hour `H`'s JIT orders are those of its legs flip-pending at
-  `H`, 7.3's "now" being `H`), and never less than the value of the orders that earned those rebates, as it was right
+  of 8 places, null when not computed; `rebate24h`, quote wei; `avgLiquidity24h`, whole quote wei, the mean value of its
+  book orders and its JIT orders (IS ALGORITHMS.md 9: a whole hour `H`'s JIT orders are those of its legs flip-pending
+  at `H`, 7.3's "now" being `H`), and never less than the value of the orders that earned those rebates, as it was right
   before each take, weighted by the rebates (IS ALGORITHMS.md 9.1); `markets`, the same per market of the scope,
   `[{ marketId, apr, rebate24h, avgLiquidity24h }]`, each computed over its market alone, so that the scope's
   `avgLiquidity24h` is not the sum of theirs; `cells`, the 96 15-minute cells oldest first,
@@ -999,6 +1053,12 @@ openOrders, openValue, summary, lifetime, unclaimed, unclaimedComplete, rows, ne
 
 When the indexing service cannot be read, the request answers `503 -1001` (1.5), `details.reason` `the indexing
 service's rebates could not be read`; its cursors are refused as 1.6 says.
+
+### 5.5 Telegram alerts
+
+`POST /v1/alerts/tg` and `POST /v1/alerts/tg/unlink` serve the OloBook app's Telegram alerts, messages to a chat when a
+wallet's orders fill or flip. The first tells the app whether the key it made for a wallet is linked to a chat, and the
+bot to link it with; the second removes the link. A program reads a wallet's fills from `@user` (6) or `myTrades` (4.3).
 
 ## 6. WebSocket
 

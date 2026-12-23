@@ -47,7 +47,7 @@ fn sel(signature: &str) -> [u8; 4] {
 }
 
 /// Spec: OLO_INDEXING 3 (the book's entries); OLO_ROUTER Interface (the router's selectors table); IBROKER (the clone's
-/// entries); each selector the first four bytes of keccak256 of its signature
+/// entries); BROKER_HOSTING "FlipStrategy" (`amendPair`); each selector the first four bytes of keccak256 of its signature
 #[test]
 fn every_selector_is_its_signatures() {
     let table = [
@@ -98,6 +98,10 @@ fn every_selector_is_its_signatures() {
         ),
         (selector::RUN_BULK, "runBulk(uint8,bytes)"),
         (selector::DEPOSIT_TO_BOOK, "depositToBook(address,uint256)"),
+        (
+            selector::AMEND_PAIR,
+            "amendPair(uint256,uint32,uint256,uint256,uint256,uint256,uint8)",
+        ),
         (selector::APPROVE, "approve(address,uint256)"),
     ];
     for (selector, signature) in table {
@@ -546,4 +550,79 @@ fn calldata_that_is_not_canonical_is_refused() {
         decode_call(Target::Book, &[0x12]),
         Err(CallError::Selector { .. })
     ));
+}
+
+/// `amend_pair`'s calldata as v1-periphery's ABI of FlipStrategy encodes it (Foundry's `cast calldata` on the signature
+/// and these arguments): the selector, then C, 12, 34,199,900, 0, 34,200,150, 10^18 and 0x74, a word each.
+const AMEND_PAIR_DATA: &str = "5c6981c2\
+    000000010001000c8000000000000000000000003d0900010000000200000001\
+    000000000000000000000000000000000000000000000000000000000000000c\
+    000000000000000000000000000000000000000000000000000000000209d95c\
+    0000000000000000000000000000000000000000000000000000000000000000\
+    000000000000000000000000000000000000000000000000000000000209da56\
+    0000000000000000000000000000000000000000000000000de0b6b3a7640000\
+    0000000000000000000000000000000000000000000000000000000000000074";
+
+/// Spec: TRANSACTIONS 2 (`amendPair(c, pairId, bidTick, bidAmount, askTick, askAmount, flags)`), 5 (check 4: the entry's
+/// exact ABI); EVENTS 1.5 (the canonical encoding: no trailing bytes, uintN within N bits)
+#[test]
+fn a_pairs_amend_is_the_strategys_abi() {
+    let amend = AmendPair {
+        c: C1,
+        pair_id: 12,
+        bid_tick: Tick(34_199_900),
+        bid_amount: U256::ZERO,
+        ask_tick: Tick(34_200_150),
+        ask_amount: U256::from(1_000_000_000_000_000_000u64),
+        flags: 0x74,
+    };
+    let data = alloy_primitives::hex::decode(AMEND_PAIR_DATA).unwrap();
+    assert_eq!(encode_call(&Call::Strategy(amend)).unwrap(), data);
+    assert_eq!(
+        decode_call(Target::Strategy, &data),
+        Ok(Call::Strategy(amend))
+    );
+    assert_eq!(amend.side(true), (Tick(34_199_900), U256::ZERO));
+    assert_eq!(amend.side(false), (amend.ask_tick, amend.ask_amount));
+    // One bit above a field's type: pairId's bit 32, a tick's, the flags' bit 8.
+    for (word, field, byte) in [
+        (1, "pairId", 27),
+        (2, "bidTick", 27),
+        (4, "askTick", 27),
+        (6, "flags", 30),
+    ] {
+        let mut wide = data.clone();
+        wide[4 + 32 * word + byte] = 1;
+        assert_eq!(
+            decode_call(Target::Strategy, &wide),
+            Err(CallError::Field { field })
+        );
+    }
+    let mut trailing = data.clone();
+    trailing.push(0);
+    let abi = Err(CallError::Abi { entry: "amendPair" });
+    assert_eq!(decode_call(Target::Strategy, &trailing), abi);
+    assert_eq!(decode_call(Target::Strategy, &data[..227]), abi);
+    // A strategy has no other entry here, and no other target has this one.
+    for target in [Target::Book, Target::Router, Target::Broker, Target::Token] {
+        assert_eq!(
+            decode_call(target, &data),
+            Err(CallError::Selector {
+                target,
+                selector: selector::AMEND_PAIR
+            })
+        );
+    }
+    let amend_of_a_clone = encode_call(&Call::Broker(BrokerCall::Op {
+        op: market_ops()[3].clone(),
+        settlement: None,
+    }))
+    .unwrap();
+    assert_eq!(
+        decode_call(Target::Strategy, &amend_of_a_clone),
+        Err(CallError::Selector {
+            target: Target::Strategy,
+            selector: selector::AMEND
+        })
+    );
 }

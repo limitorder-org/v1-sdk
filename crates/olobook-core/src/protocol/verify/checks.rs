@@ -7,11 +7,13 @@
 //! approvals (check 8). A ladder's modify is signed only for an intent that names its mask, the mask the calldata's,
 //! every index in it the intent's; a partial cancel only of the resting sub-orders the intent drops; no replace. A
 //! batch claim only of the intent's slot, an intent that names a sub-order's index for one refused (TRANSACTIONS 3, "A
-//! batch claim names its slot"). A deposit and a withdrawal are checked by `account`.
+//! batch claim names its slot"). An amend of a clone's order is its strategy's `amendPair` when the order is a Flip to
+//! Make leg by the facts the SDK read, and the clone's `amend` only when it is none. A deposit and a withdrawal are
+//! checked by `account`.
 
 use alloy_primitives::{Address, U256};
 
-use super::{Facts, Refusal, UnsignedTx, router};
+use super::{Facts, Leg, Refusal, UnsignedTx, router};
 use crate::protocol::batch_word::BatchKind;
 use crate::protocol::calls::{BookCall, BrokerCall, Call};
 use crate::protocol::enforce::{self, Mismatch, Spend, Underived};
@@ -21,7 +23,7 @@ use crate::protocol::intent::{
     Release, Row, Side,
 };
 use crate::protocol::market_op::MarketOp;
-use crate::protocol::params::{BatchParams, Tag, TakeParams, mode};
+use crate::protocol::params::{BatchParams, Tag, TakeParams, config_of, mode};
 
 /// What the main call is allowed to carry as value, and what it pulls from the wallet, per token address.
 pub(crate) struct Checked {
@@ -88,7 +90,7 @@ pub(crate) fn main(
     intent: &Intent,
     bounds: &ConfirmedBounds,
     facts: &Facts,
-    tx: &UnsignedTx,
+    (tx, leg): (&UnsignedTx, Option<Leg>),
     call: &Call,
 ) -> Result<Checked, Refusal> {
     let row = intent.row()?;
@@ -124,7 +126,10 @@ pub(crate) fn main(
                 new_quantity,
             },
         ) => {
-            amend(intent, facts, tx, call, (order, new_tick, new_quantity))?;
+            match leg {
+                Some(leg) => amend_leg(intent, facts, call, leg, (order, new_tick, new_quantity))?,
+                None => amend(intent, facts, tx, call, (order, new_tick, new_quantity))?,
+            }
             U256::ZERO
         }
         (Row::Settle, Action::Cancel { order }) => {
@@ -194,7 +199,7 @@ fn op_of<'c>(intent: &Intent, tx: &UnsignedTx, call: &'c Call) -> Result<&'c Mar
         (Call::Book(_) | Call::Broker(_), _) => {
             Err(Refusal::Entry("an entry the intent does not allow"))
         }
-        (Call::Router(_) | Call::Approve { .. }, _) => {
+        (Call::Router(_) | Call::Strategy(_) | Call::Approve { .. }, _) => {
             Err(Refusal::Entry("not a book or clone entry"))
         }
     }
@@ -351,6 +356,49 @@ fn amend(
             parameter: "order.kind",
         })),
     }
+}
+
+/// An amend of a Flip to Make leg (TRANSACTIONS 5, checks 4 and 5): its strategy's `amendPair` alone, never the clone's
+/// `amend`, which would take the order out of its pair; the market's current C, the order's version current, the order's
+/// pair, the order's side at the intent's tick with its amount, the other side at the pair's own tick with amount 0,
+/// which keeps the amount it has, and the settle flag of the funding. That tick is the one read: when another
+/// transaction has changed it by inclusion, the call puts it back, which can spend that side's token, and no check here
+/// counts it (2, "Bounds"). Its probes are not checked. It takes no `Settlement`: what its flip frees stays in the
+/// clone's account, so a release asked to the wallet is refused (2, "Payouts").
+fn amend_leg(
+    intent: &Intent,
+    facts: &Facts,
+    call: &Call,
+    leg: Leg,
+    change: (OrderRef, Tick, U256),
+) -> Result<(), Refusal> {
+    let (order, new_tick, new_quantity) = change;
+    let Call::Strategy(amend) = call else {
+        return Err(Refusal::Entry(
+            "a Flip to Make leg not amended by its strategy's amendPair",
+        ));
+    };
+    let is_bid = facts
+        .order_side
+        .ok_or(Refusal::Unverifiable("the order's side"))?;
+    if intent.release == Some(Release::Wallet) {
+        return Err(Refusal::Illegal(Illegal {
+            parameter: "release",
+        }));
+    }
+    // The strategy names the leg by its position in the current version, which the facts were read at.
+    let current = facts.market.current;
+    let of_current = matches!(order, OrderRef::Pool { version, .. } if version == current.version);
+    expect(of_current, "version")?;
+    let c = config_of(facts.market.k, current).map_err(|_| Refusal::Unverifiable("tag"))?;
+    expect(amend.c == c, "market word")?;
+    expect(amend.pair_id == leg.pair_id, "pair")?;
+    expect(amend.side(is_bid) == (new_tick, new_quantity), "order")?;
+    expect(
+        amend.side(!is_bid) == (leg.other_tick, U256::ZERO),
+        "other leg",
+    )?;
+    expect(amend.flags & 0x0f == maker_flags(intent), "flags")
 }
 
 /// Whether a batch params word and its amounts name exactly `orders` (index, order) under `mask`: each named index its

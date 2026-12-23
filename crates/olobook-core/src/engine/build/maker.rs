@@ -11,10 +11,11 @@
 use alloy_primitives::{Address, U256};
 
 use super::{BuildContext, BuildError, Planned, maker_of, missing, place_flags, take_settle};
+use crate::derived::balances::leg_at;
 use crate::engine::error::EngineError;
 use crate::engine::estimate::EstimatedTake;
 use crate::engine::ladder::{LadderRequest, plan as ladder_plan};
-use crate::engine::limit::{LimitPlan, LimitRequest, RestPlan, limit_crossing};
+use crate::engine::limit::{LimitPlan, LimitRequest, RestPlan, check_rests, limit_crossing};
 use crate::engine::overlay::Overlay;
 use crate::protocol::batch_word::BatchKind;
 use crate::protocol::calls::{BookCall, BrokerCall, Call};
@@ -126,13 +127,16 @@ fn version_tag(
 }
 
 /// Amend (TRANSACTIONS 2: book `modify`, clone `amend`; its maxIn, required, the whole new escrow): a pool order of the
-/// current version (an older version's is MarketFrozen), or a batch sub-order by a modify of its index.
+/// current version (an older version's is MarketFrozen), or a batch sub-order by a modify of its index, each to a maker
+/// tick and an amount worth minQuote there ([`check_rests`]). A clone's order that is a Flip to Make leg is amended by
+/// its strategy's `amendPair` (`pair`), and by nothing else.
 pub(super) fn amend(
     view: &Overlay<'_>,
     intent: &Intent,
     ctx: &BuildContext,
     change: (OrderRef, Tick, U256),
 ) -> Result<Planned, BuildError> {
+    let (order, new_tick, new_quantity) = change;
     let market = view
         .state()
         .book()
@@ -142,7 +146,20 @@ pub(super) fn amend(
     if version != market.current_version {
         return Err(BuildError::Engine(EngineError::MarketFrozen));
     }
+    // A release the request cannot ask for, and an order the book would not rest, are refused whatever the order is.
     let (main, to) = maker_call(intent, ctx, op)?;
+    check_rests(market, new_tick, new_quantity)?;
+    if let (Some(clone), OrderRef::Pool { version, pos }) = (intent.via, order)
+        && let Some((pair, is_bid)) = leg_at(view.state(), clone, (intent.market, version, pos))
+    {
+        return super::pair::amend(
+            view,
+            intent,
+            clone,
+            (pair, is_bid),
+            (new_tick, new_quantity),
+        );
+    }
     Ok(Planned {
         order_side: Some(is_bid),
         ..Planned::of(main, to)

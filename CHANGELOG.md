@@ -5,6 +5,64 @@ What each release of this repository changes for a caller, newest first. Each re
 (`olobook_core::REDUCER_VERSION`) or a change a caller's code must follow is a new minor version, and anything else a
 new patch version.
 
+## v0.8.0
+
+### Migrating from v0.7
+
+- An amend of a Flip to Make leg through its Broker clone keeps the order in its pair: `engine::build` makes it the
+  `amendPair` of the clone's FlipStrategy (`docs/spec/TRANSACTIONS.md` 3, "Amending a leg"), where it made it the
+  clone's `amend`. The main transaction's target is then the strategy: a signer that keeps a list of the contracts it
+  calls adds it. The approval's spender is the clone, as before.
+- `ChainConfig` of `olobook-sdk` has a new field, `flip_factory`, the chain's FlipStrategyFactory: a caller that writes
+  its `ChainConfig` itself adds it. `ChainConfig::from_source` fills it, `BackendSource::discover_contracts` finds it
+  and checks it on the caller's node, and the `thin_contracts` and `thin_order` examples print it and read it as
+  `OLO_FLIP_FACTORY`. A caller that amends through a Broker clone must set it: without it the checks cannot tell a leg
+  from another order, and `facts::read` refuses every amend of a clone's pool order (`SdkError::MissingFact`), which
+  v0.7 signed.
+- From version 0.12 on, the hosted API refuses every build that an SDK below v0.8.0 asks for.
+- The checks before signing (`docs/spec/TRANSACTIONS.md` 5) tell a leg by what the chain says of it. For an amend of a
+  clone's pool order, `facts::read` reads on the caller's node the clone's strategy (`Rpc::strategy_of`), the pair that
+  the strategy has the order's position bound to (`Rpc::leg_pair_of`), and that pair's positions and ticks
+  (`Rpc::pair_of`). A leg is signed only as its strategy's `amendPair`, for its own pair, with the new tick and quantity
+  of the intent, the other leg's tick as it is and its amount 0; any other order only as the clone's `amend`.
+  `protocol::verify::Facts` has a new field, `hosting`: a caller that makes its own `Facts` fills it for such an amend,
+  or the check refuses it (`Refusal::Unverifiable`).
+- `Order::order_list_id` of `backend::types` is the Flip to Make pair the order was placed for, on a closed order as on
+  an open one and whether or not the pair is still live, from version 0.11 of the hosted API on. It was the live pair
+  that an open order was a leg of: a caller that told the legs by it reads `BackendSource::open_order_list`, which gives
+  the legs of the live pairs.
+- `protocol::calls::Call::Strategy` and `Target::Strategy` are new, for `AmendPair` with its encoding and its decoding:
+  a match on either enum needs an arm more.
+- `engine::flip::FlipRevert::NotOperator` holds an `engine::flip::CannotAct`, why the clone refuses its strategy, where
+  it held nothing.
+- `BuildError::Leg` is new, with why a leg is not amended (`engine::build::LegRefusal`): the pair's bid would not be
+  below its ask, the quantity is more than an order holds, or the strategy cannot act on the clone.
+
+### Changes
+
+- `engine::build` refuses an amend, and `engine::ladder::plan` an order that its call would rest, at a tick that is no
+  maker tick of the market (`EngineError::Refused` with `TakeRefusal::TickOutOfRange`, as a limit order's is), or of an
+  amount worth less than `minQuote` there (`EngineError::BelowMinQuote`, as a ladder's order was already): the book
+  reverts both (`docs/spec/TRANSACTIONS.md` 3, "What an amend or a ladder rests"). An amend that leaves
+  the tick and the amount of an order worth less than `minQuote` as they are gets the second refusal too, though the
+  book takes it when the order has fills to pay: a claim pays them.
+- `engine::build::Build::expected_pair` is new: both legs of an amended leg's pair as the call would leave them, `None`
+  for any other build. `backend::types::BuildResponse::expected_pair` is the same as the hosted API answers it, and
+  `BackendChain::flip_factory` the FlipStrategyFactory it lists; both are `None` where the API is older than version
+  0.12.
+- `pending::outcome` reads an `amendPair` as `Outcome::Modified`, with the order at the position and the tick its pair
+  has for it after the call, `PARTIALLY_FILLED` when the call paid fills of that order. `pending::Entry::AmendPair` is
+  its entry.
+- `derived::balances::leg_at` is new: the live pair that an order of a clone's is a leg of, and whether it is the bid.
+- A `place`, and the rest of a `takeThenRest`, built through a Broker clone that has a FlipStrategy keeps clear of that
+  strategy's live Flip to Make pairs: neither its position nor any of its probes is one that such a pair names in the
+  market, a pair of an older version and an empty leg included (`docs/spec/TRANSACTIONS.md` 3, "Position"). The strategy
+  could take an order there for its leg. `engine::positions::Picker` does this for a maker that is such a clone; every
+  other maker's picks are the same, seed for seed.
+- `order_list_id`, the Flip to Make pair an order was placed for, is new on `MakerFill` and on `HistoryEvent::Fill`,
+  `HistoryEvent::Claim` and `HistoryEvent::Cancel` of `backend::types` (`docs/spec/BACKEND_API.md` 4.3, 4.4). It is
+  `None` for an order of no pair, and for every order where the hosted API is older than version 0.11.
+
 ## v0.7.0
 
 ### Migrating from v0.6

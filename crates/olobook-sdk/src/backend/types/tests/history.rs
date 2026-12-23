@@ -62,9 +62,10 @@ fn take_read() -> OwnTake {
 
 /// One row of each kind of 4.4, newest first.
 fn rows() -> Vec<Value> {
-    let fill = json!({ "base": "100", "quote": "42", "rebate": "1" });
-    let claim = json!({ "base": null, "quote": "42", "rebate": "1" });
-    let cancel = json!({ "base": "0", "quote": null });
+    let pair = |id: u8| format!("0x{:040x}:{id}", 0xc1);
+    let fill = json!({ "base": "100", "quote": "42", "rebate": "1", "orderListId": pair(7) });
+    let claim = json!({ "base": null, "quote": "42", "rebate": "1", "orderListId": pair(8) });
+    let cancel = json!({ "base": "0", "quote": null, "orderListId": pair(9) });
     let with = |fields: Value| {
         let mut order = pool_bid();
         order
@@ -162,11 +163,12 @@ fn history_reads_its_page_and_each_rows_key() {
 }
 
 /// Spec: BACKEND_API 4.4 (`fill`, `claim` and `cancel`: the order's `order`, `side`, `tick` and `price`, and `base` and
-/// `quote`, each null where the indexing service gives none, `fill` and `claim` with their `rebate`; `market`: `side`,
-/// `base`, `quote`, `fee` and `take`, a take as `myTrades` writes one, 4.3), 1.2 (`BUY` and `SELL`, a price beside each
-/// tick)
+/// `quote`, each null where the indexing service gives none, `fill` and `claim` with their `rebate`, and each its
+/// `orderListId`, the order's Flip to Make pair, 4.3; `market`: `side`, `base`, `quote`, `fee` and `take`, a take as
+/// `myTrades` writes one, 4.3), 1.2 (`BUY` and `SELL`, a price beside each tick)
 #[test]
 fn history_reads_its_orders_fills_claims_cancels_and_market_orders() {
+    let pair = |id: u8| Some(format!("0x00000000000000000000000000000000000000c1:{id}"));
     assert_eq!(
         events()[..4],
         [
@@ -175,17 +177,20 @@ fn history_reads_its_orders_fills_claims_cancels_and_market_orders() {
                 base: Some(U256::from(100u8)),
                 quote: Some(U256::from(42u8)),
                 rebate: U256::from(1u8),
+                order_list_id: pair(7),
             },
             HistoryEvent::Claim {
                 order: pool_bid_read(),
                 base: None,
                 quote: Some(U256::from(42u8)),
                 rebate: U256::from(1u8),
+                order_list_id: pair(8),
             },
             HistoryEvent::Cancel {
                 order: pool_bid_read(),
                 base: Some(U256::ZERO),
                 quote: None,
+                order_list_id: pair(9),
             },
             HistoryEvent::Market {
                 side: Side::Sell,
@@ -196,6 +201,27 @@ fn history_reads_its_orders_fills_claims_cancels_and_market_orders() {
             },
         ]
     );
+}
+
+/// Spec: BACKEND_API 4.4 (`fill`, `claim` and `cancel`: `orderListId` null for an order of no pair, 4.3). A service
+/// from before the field writes none of it, which reads as null does.
+#[test]
+fn a_row_of_an_order_of_no_pair_has_none_and_so_has_one_without_the_field() {
+    let list_of = |row: &Value| match HistoryRow::read(row).unwrap().event {
+        HistoryEvent::Fill { order_list_id, .. }
+        | HistoryEvent::Claim { order_list_id, .. }
+        | HistoryEvent::Cancel { order_list_id, .. } => order_list_id,
+        other => panic!("{other:?}"),
+    };
+    for mut row in rows().into_iter().take(3) {
+        assert!(list_of(&row).is_some());
+        row["orderListId"] = json!(null);
+        assert_eq!(list_of(&row), None);
+        row.as_object_mut().unwrap().remove("orderListId");
+        assert_eq!(list_of(&row), None);
+        row["orderListId"] = json!(7);
+        assert_eq!(HistoryRow::read(&row).unwrap_err().field, "orderListId");
+    }
 }
 
 /// Spec: BACKEND_API 4.4 (`swap`: `{ sender, flowsKnown, tokenIn, amountIn, payer, tokenOut, amountOut, recipient,

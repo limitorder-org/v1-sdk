@@ -7,6 +7,8 @@ use crate::derived::fixtures::{clone, owner, with_clone};
 use crate::engine::fixtures::*;
 use crate::state::test_support::logs::*;
 
+mod pairs;
+
 fn u(v: u64) -> U256 {
     U256::from(v)
 }

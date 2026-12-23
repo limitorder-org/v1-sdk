@@ -1,10 +1,12 @@
 //! Picking a pool position for a place (OLO_INDEXING 6, "Picking a position"): a free position of the market's current
 //! version, preferring used ones (a warmed range from `PoolWarmed`, or a dead position: a rewrite instead of a fresh
 //! write), one picked at random among them, with up to 8 probes (a place takes at most 15, a takeThenRest's rest 7);
-//! never a position, nor a probe window over one, where the maker holds a live order in an older version. The core has
-//! no randomness (CONTRIBUTING.md R2): the SDK passes a seed, and the draws are a fixed function of it (SplitMix64).
-//! What the document leaves open (64 random tries, then a scan; a fresh position when none is used) is the
-//! reference implementation's convention.
+//! never a position, nor a probe window over one, where the maker holds a live order in an older version, nor one that
+//! a live pair of the maker's FlipStrategy names, when the maker is a clone that has one (TRANSACTIONS 3, "Position"):
+//! the strategy knows a pair's leg by its position (BROKER_HOSTING "FlipStrategy"). The core has no randomness
+//! (CONTRIBUTING.md R2): the SDK passes a seed, and the draws are a fixed function of it (SplitMix64). What the
+//! document leaves open (64 random tries, then a scan; a fresh position when none is used) is the reference
+//! implementation's convention.
 
 use alloy_primitives::Address;
 use std::collections::BTreeSet;
@@ -58,6 +60,8 @@ pub struct Picker<'v, 'a> {
     view: &'v Overlay<'a>,
     version: VersionKey,
     maker: Address,
+    /// The positions the live pairs of the maker's strategy name in the market (TRANSACTIONS 3, "Position").
+    legs: BTreeSet<Pos>,
     /// Positions not to pick (reserved by earlier picks, or found busy on chain).
     pub exclude: BTreeSet<Pos>,
 }
@@ -65,11 +69,21 @@ pub struct Picker<'v, 'a> {
 impl<'v, 'a> Picker<'v, 'a> {
     /// A picker of `market`'s current version for `maker`; `None` for a market the state does not hold.
     pub fn new(view: &'v Overlay<'a>, market: MarketId, maker: Address) -> Option<Self> {
-        let current = view.state().book().market(market)?.current_version;
+        let book = view.state().book();
+        let current = book.market(market)?.current_version;
+        let strategy = book.broker(maker).and_then(|broker| broker.strategy);
+        // Both legs' positions, an empty leg's too, whatever the pair's version: a flip moves it into the current one.
+        let legs = strategy
+            .into_iter()
+            .flat_map(|strategy| book.strategy_pairs(strategy))
+            .filter(|pair| pair.market_id == market)
+            .flat_map(|pair| [pair.bid_pos, pair.ask_pos])
+            .collect();
         Some(Self {
             view,
             version: (market, current),
             maker,
+            legs,
             exclude: BTreeSet::new(),
         })
     }
@@ -86,19 +100,24 @@ impl<'v, 'a> Picker<'v, 'a> {
             })
     }
 
-    /// Free for the maker: no live order there now, none of the maker's at that number in another version, not
-    /// excluded.
+    /// Whether no order of the maker's may land at `pos`, free or not: a leg's position of its strategy's pairs, or a
+    /// number it holds in another version.
+    fn kept_clear(&self, pos: Pos) -> bool {
+        self.legs.contains(&pos) || self.held_elsewhere(pos)
+    }
+
+    /// Free for the maker: no live order there now, not to be kept clear of its orders, not excluded.
     pub fn available(&self, pos: Pos) -> bool {
         !self.exclude.contains(&pos)
             && !self.view.busy(position(self.version, pos))
-            && !self.held_elsewhere(pos)
+            && !self.kept_clear(pos)
     }
 
-    /// `probes` cut before the first position after `pos` the maker holds live in another version.
+    /// `probes` cut before the first position after `pos` to be kept clear of the maker's orders.
     fn probes_for(&self, pos: Pos, probes: u8) -> u8 {
         (1..=probes)
             // Positions wrap past 2^32 − 1 (OLO_INDEXING 3, the probes "mod 2^32").
-            .find(|k| self.held_elsewhere(Pos(pos.0.wrapping_add(u32::from(*k)))))
+            .find(|k| self.kept_clear(Pos(pos.0.wrapping_add(u32::from(*k)))))
             .map_or(probes, |k| k.saturating_sub(1))
     }
 

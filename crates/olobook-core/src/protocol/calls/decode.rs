@@ -6,9 +6,11 @@ use alloy_primitives::{Address, B256, U256};
 
 use super::codec::{self, Arg, Kind};
 use super::{
-    BookCall, BrokerCall, Call, CallError, Permit, RouterCall, Settlement, Swap, Target, selector,
+    AmendPair, BookCall, BrokerCall, Call, CallError, Permit, RouterCall, Settlement, Swap, Target,
+    selector,
 };
 use crate::protocol::broker_ops::decode_bulk;
+use crate::protocol::ids::Tick;
 use crate::protocol::market_op::MarketOp;
 use crate::protocol::ops_stream::parse_ops;
 use crate::protocol::params::{
@@ -65,6 +67,11 @@ impl Args {
         u8::try_from(self.word()?).map_err(|_| CallError::Field { field })
     }
 
+    /// A `uint32`, or a tick, which fits one.
+    fn uint32(&mut self, field: &'static str) -> Result<u32, CallError> {
+        u32::try_from(self.word()?).map_err(|_| CallError::Field { field })
+    }
+
     fn settlement(&mut self) -> Result<Settlement, CallError> {
         match self.small("settlement")? {
             0 => Ok(Settlement::Internal),
@@ -108,6 +115,7 @@ pub fn decode_call(target: Target, data: &[u8]) -> Result<Call, CallError> {
         Target::Book => book(sel, data).map(|c| c.map(Call::Book)),
         Target::Router => router(sel, data).map(|c| c.map(Call::Router)),
         Target::Broker => broker(sel, data).map(|c| c.map(Call::Broker)),
+        Target::Strategy => strategy(sel, data).map(|c| c.map(Call::Strategy)),
         Target::Token => token(sel, data),
     }?
     .ok_or(unknown)
@@ -353,6 +361,22 @@ fn broker(sel: [u8; 4], data: &[u8]) -> Result<Option<BrokerCall>, CallError> {
             }
         }
         _ => return Ok(None),
+    }))
+}
+
+fn strategy(sel: [u8; 4], data: &[u8]) -> Result<Option<AmendPair>, CallError> {
+    if sel != selector::AMEND_PAIR {
+        return Ok(None);
+    }
+    let mut a = Args::read(sel, data, &[W, W, W, W, W, W, W], "amendPair")?;
+    Ok(Some(AmendPair {
+        c: a.word()?,
+        pair_id: a.uint32("pairId")?,
+        bid_tick: Tick(a.uint32("bidTick")?),
+        bid_amount: a.word()?,
+        ask_tick: Tick(a.uint32("askTick")?),
+        ask_amount: a.word()?,
+        flags: a.small("flags")?,
     }))
 }
 

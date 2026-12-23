@@ -63,7 +63,7 @@ fn one_take(call: &Call) -> Result<OneTake<'_>, Refusal> {
             Err(Refusal::PermitEntry)
         }
         Call::Router(router) => router.one_take().ok_or(Refusal::Entry("swapRoute")),
-        Call::Book(_) | Call::Broker(_) | Call::Approve { .. } => {
+        Call::Book(_) | Call::Broker(_) | Call::Strategy(_) | Call::Approve { .. } => {
             Err(Refusal::Entry("not a router swap"))
         }
     }

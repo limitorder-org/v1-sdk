@@ -260,6 +260,7 @@ async fn thin_checks(
         book: BOOK,
         router: ROUTER,
         broker_factory: None,
+        flip_factory: None,
         weth: None,
         fee_on_transfer: listed.iter().copied().collect(),
     };
@@ -384,6 +385,7 @@ async fn thick(
         book: meta.book,
         router: meta.config.router.unwrap(),
         broker_factory: meta.config.broker_factory,
+        flip_factory: meta.config.flip_factory,
         weth: None,
         fee_on_transfer: BTreeSet::from([if buy { base.0 } else { quote.0 }]),
     };

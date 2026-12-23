@@ -56,6 +56,9 @@ pub(crate) async fn run(api: &BackendSource, rpc: &Rpc) -> Result<String, Error>
     if let Some(factory) = found.broker_factory {
         lines.push(format!("OLO_BROKER_FACTORY={factory:#x}"));
     }
+    if let Some(factory) = found.flip_factory {
+        lines.push(format!("OLO_FLIP_FACTORY={factory:#x}"));
+    }
     if let Some((_, id)) = found.weth {
         lines.push(format!("OLO_WETH_ID={id}"));
     }

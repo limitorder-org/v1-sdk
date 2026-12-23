@@ -1,6 +1,7 @@
 //! A mined transaction's result per entry (BACKEND_API 4.2), read from the user's own logs of its receipt with the core's
 //! decoder (EVENTS.md 3): the book's logs whose maker or taker is the user, the user's clone, or, for a router swap,
-//! the router; a strategy's flip in the same transaction is someone else's.
+//! the router; a strategy's flip in the same transaction is someone else's. An amend of a Flip to Make leg is read from
+//! the strategy's `PairSet` too.
 //!
 //! - `place`: NEW with its order id from Placed (version and position as landed).
 //! - A take (book `take`, router `swap`, router `swapRoute` of one hop): FILLED when its amount is filled to its unit,
@@ -12,6 +13,9 @@
 //! - `takeThenRest`: PARTIALLY_FILLED with the rest's order id when a rest was placed; with no Placed, FILLED when its
 //!   fills are its whole amount, else EXPIRED (the remainder stayed with the user).
 //! - `modify`: the order as modified, NEW, or PARTIALLY_FILLED when the call paid fills (a Claimed).
+//! - A strategy's `amendPair`: the order at the position and tick its `PairSet`, the call's last log, gives its side,
+//!   resting the call's quantity as the book stores it, NEW, or PARTIALLY_FILLED when the call paid fills of the order (a
+//!   Claimed of it, not of the other leg).
 //! - `cancel`: CANCELED; `claim`: the order as claimed. `manageBatchSubs`: each sub-order the call acted on, by index.
 //! - `multicall`, a clone's `runBulk`: not read in v1, which builds neither and whose checks before signing refuse both
 //!   (TRANSACTIONS 2 "Not built in v1", 5); a clone's `depositToBook`, which calls the book's `multicall`, is a deposit.
@@ -20,10 +24,12 @@
 //!   `tokenAddr(id)`); `withdraw`, a clone's `withdraw`: WITHDRAWN with what it paid out of it.
 //! - A successful receipt without its entry's logs: UNKNOWN_RESULT.
 
+mod pair;
+
 use alloy_primitives::{Address, U256};
 use olobook_core::engine::walk::one_more_unit_fits;
 use olobook_core::protocol::batch_word::{BatchKind, BatchPacked, MainWord};
-use olobook_core::protocol::calls::{BookCall, BrokerCall, Call};
+use olobook_core::protocol::calls::{AmendPair, BookCall, BrokerCall, Call};
 use olobook_core::protocol::events::{BookEvent, Take, decode_book};
 use olobook_core::protocol::fills::FillRecord;
 use olobook_core::protocol::ids::{MarketId, Pos, Slot, Tick, TokenId, VersionNo};
@@ -91,6 +97,15 @@ pub enum Entry {
     },
     /// `modify`, a clone's `amend`.
     Modify,
+    /// A strategy's `amendPair` for an amend of one leg.
+    AmendPair {
+        /// The pair.
+        pair_id: u32,
+        /// The amended leg's side, true for the bid.
+        is_bid: bool,
+        /// The amount the call gives that leg, base wei.
+        amount: U256,
+    },
     /// `cancel`.
     Cancel,
     /// `claim`.
@@ -144,7 +159,23 @@ impl Entry {
             }
             Call::Book(BookCall::Withdraw { token, .. })
             | Call::Broker(BrokerCall::Withdraw { token, .. }) => Self::Withdraw { token: *token },
+            Call::Strategy(amend) => Self::of_amend_pair(amend),
             Call::Book(_) | Call::Broker(_) | Call::Approve { .. } => Self::Other,
+        }
+    }
+
+    /// An `amendPair`'s entry: the leg amended is the one the call gives an amount. One that gives both legs an amount, or
+    /// neither, is no amend of one order, and is never signed (TRANSACTIONS 5).
+    fn of_amend_pair(amend: &AmendPair) -> Self {
+        let leg = |is_bid: bool, amount: U256| Self::AmendPair {
+            pair_id: amend.pair_id,
+            is_bid,
+            amount,
+        };
+        match (amend.bid_amount.is_zero(), amend.ask_amount.is_zero()) {
+            (false, true) => leg(true, amend.bid_amount),
+            (true, false) => leg(false, amend.ask_amount),
+            (true, true) | (false, false) => Self::Other,
         }
     }
 }
@@ -267,9 +298,9 @@ pub enum Outcome {
         /// The fills.
         fills: Vec<TakeFills>,
     },
-    /// A modify's order as modified.
+    /// A modify's order as modified, or an amended Flip to Make leg as its pair's `amendPair` left it.
     Modified {
-        /// NEW, or PARTIALLY_FILLED when the call paid fills.
+        /// NEW, or PARTIALLY_FILLED when the call paid fills of the order.
         status: OrderStatus,
         /// The order.
         order: Order,
@@ -526,6 +557,7 @@ fn maker_outcome(entry: &Entry, events: &[BookEvent]) -> Outcome {
         }),
         Entry::Take(_)
         | Entry::TakeThenRest { .. }
+        | Entry::AmendPair { .. }
         | Entry::Deposit { .. }
         | Entry::Withdraw { .. }
         | Entry::Other => None,
@@ -656,6 +688,16 @@ pub fn outcome_with(
         Entry::Deposit { .. } | Entry::Withdraw { .. } => {
             account_outcome(&tx.entry, (tx.from, tx.intent.via), &events, tokens)
         }
+        Entry::AmendPair {
+            pair_id,
+            is_bid,
+            amount,
+        } => pair::outcome(
+            &tx.intent,
+            (*pair_id, *is_bid, *amount),
+            &receipt.logs,
+            &events,
+        ),
         Entry::Place
         | Entry::Modify
         | Entry::Cancel
