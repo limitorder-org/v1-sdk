@@ -1,12 +1,14 @@
 //! A mock backend for the thin examples (tests/examples.rs) and the typed reads (tests/backend.rs), on 127.0.0.1
 //! (CONTRIBUTING.md R28): `/v1/info` (BACKEND_API 1.1) and the reads under the chain's path, each answered in its
-//! section's shape (1.2-1.4, 2, 3.4, 4.3-4.5, 5.1, 5.3, 5.4) for one market at one block, the builds (3.6: one main
-//! transaction, or the transactions a test gives, or `409 not_synced` to a `minBlock` above that block, 1.4, 1.5), and
-//! the WebSocket (6): a
-//! subscription's reply, one trade and one depth change above that block. The wallet holds a bid of its own and two
-//! Broker clones, one of them hosting a Flip to Make pair whose ask leg filled in part; another wallet's orders rest at
-//! the best ask. `depth` answers each level's orders when asked, and `trades` its pages, newest first or oldest first.
-//! It records the path and query of every request, so a test can tell which reads an example made and what each sent.
+//! section's shape (1.2-1.4, 2, 3.4, 4.3-4.5, 5.1, 5.3, 5.4) for one market at one block, with a proprietary
+//! market beside it in the lists of markets, the builds (3.6: one main transaction, or the transactions a test gives),
+//! `409 not_synced` to either at a `minBlock` above that block (1.4, 1.5), and the WebSocket (6): a subscription's
+//! reply, one trade and one depth change above that block. A request the API does not take is refused as 1.5 says
+//! (`mock_backend_requests.rs`). The wallet holds a bid of its own and two Broker clones, one of them hosting a Flip to
+//! Make pair whose ask leg filled in part; another wallet's orders rest at the best ask. `depth` answers each level's
+//! orders when asked, `trades` its pages, newest first or oldest first, and the lists of markets and of clones theirs.
+//! It records the path and query of every request and the body of every build, so a test can tell which reads an
+//! example made and what each sent.
 
 use axum::Router;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -16,6 +18,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
+
+#[path = "mock_backend_requests.rs"]
+mod requests;
 
 /// The chain path the mock serves.
 pub(crate) const CHAIN: u64 = 1;
@@ -31,12 +36,11 @@ const BLOCK: u64 = 100;
 pub(crate) struct Backend {
     /// The path of every request, its query after a `?` when it has one, in order.
     pub(crate) requests: Mutex<Vec<String>>,
-    /// Fields `/v1/info` adds to the chain, over its own (its contracts, say, or a `generation` of `null`); none by
-    /// default, as a backend that lists no contracts.
+    /// The body of every build, in order.
+    pub(crate) bodies: Mutex<Vec<Value>>,
+    /// Fields `/v1/info` gives the chain in place of its own (its contracts, say, or a `generation` of `null`); none by
+    /// default, the chain's contracts then null, as while its state loads.
     pub(crate) chain: Mutex<serde_json::Map<String, Value>>,
-    /// The bounds every build lacks, when some: each build is then a preview naming them (BACKEND_API 3.6); none by
-    /// default.
-    pub(crate) missing: Mutex<Option<Vec<&'static str>>>,
     /// The transactions every build answers, in BACKEND_API 3.6's shape, when a test gives some; one main transaction
     /// to the book by default.
     pub(crate) transactions: Mutex<Option<Value>>,
@@ -76,6 +80,36 @@ fn market() -> Value {
     })
 }
 
+/// Market 2 (BACKEND_API 1.3): market 1's pair, proprietary, so never its default.
+fn proprietary_market() -> Value {
+    let mut other = market();
+    other["marketId"] = json!(2);
+    other["proprietary"] = json!(true);
+    other["default"] = json!(false);
+    other
+}
+
+/// The page of the markets that the request asks for (BACKEND_API 1.3), of `rows`, one a market in market id order:
+/// those above `after`, the proprietary market 2 only when asked; and its `next`.
+fn market_page(uri: &Uri, rows: [Value; 2]) -> (Vec<Value>, Value) {
+    let all = parameter(uri, "includeProprietary").is_some_and(|p| p == "true");
+    let above = parameter(uri, "after").map_or(0, |after| after.parse::<u64>().unwrap());
+    let mut rows = Vec::from(rows);
+    rows.retain(|m| m["marketId"].as_u64() > Some(above) && (all || m["marketId"] != 2));
+    first_page(uri, rows, "marketId")
+}
+
+/// The first of `rows`, up to the request's `limit` or 1,000 (BACKEND_API 1.3, 5.3), and the page's `next`, the last
+/// one's `id` when another follows.
+fn first_page(uri: &Uri, mut rows: Vec<Value>, id: &str) -> (Vec<Value>, Value) {
+    let limit = parameter(uri, "limit").map_or(1_000, |limit| limit.parse::<usize>().unwrap());
+    let more = rows.len() > limit;
+    rows.truncate(limit);
+    let next = rows.last().filter(|_| more);
+    let next = next.map_or(Value::Null, |row| row[id].clone());
+    (rows, next)
+}
+
 /// Market 1's 24-hour ticker (BACKEND_API 2): one take of the trade below, no USD price.
 fn day() -> Value {
     json!({
@@ -87,7 +121,8 @@ fn day() -> Value {
     })
 }
 
-/// A ticker of market 1 when the request names it, else of every market (BACKEND_API 2).
+/// `ticker` of market 1 when the request names it, else the page of every market's that it asks for (BACKEND_API 2),
+/// market 2's written as market 1's.
 fn one_or_all(uri: &Uri, ticker: Value) -> Value {
     let named = uri.query().is_some_and(|q| q.contains("marketId="));
     if named {
@@ -95,8 +130,28 @@ fn one_or_all(uri: &Uri, ticker: Value) -> Value {
         one["view"] = view();
         one
     } else {
-        json!({ "view": view(), "tickers": [ticker] })
+        let mut other = ticker.clone();
+        other["marketId"] = json!(2);
+        let (tickers, next) = market_page(uri, [ticker, other]);
+        json!({ "view": view(), "tickers": tickers, "next": next })
     }
+}
+
+/// An error's body (BACKEND_API 1.5).
+fn error(status: StatusCode, code: i64, msg: &str, details: Value) -> Response {
+    let body = json!({ "code": code, "msg": msg, "details": details });
+    (status, axum::Json(body)).into_response()
+}
+
+/// A request the API does not take, refused for `param` (BACKEND_API 1.5).
+fn malformed(param: &str) -> Response {
+    let msg = format!("{param} is not a parameter of this request, or not in its form");
+    error(
+        StatusCode::BAD_REQUEST,
+        -1100,
+        &msg,
+        json!({ "param": param }),
+    )
 }
 
 /// `GET /v1/info` (BACKEND_API 1.1): this chain, loaded.
@@ -104,7 +159,7 @@ async fn info(State(backend): State<Arc<Backend>>, uri: Uri) -> axum::Json<Value
     backend.record(&uri);
     let mut chain = json!({
         "chainId": CHAIN, "book": format!("0x{:040x}", BOOK), "path": CHAIN.to_string(), "generation": 1,
-        "reducerVersion": 4,
+        "reducerVersion": 5, "router": null, "brokerFactory": null, "weth": null,
     });
     if let Some(fields) = chain.as_object_mut() {
         fields.extend(backend.chain.lock().unwrap().clone());
@@ -112,18 +167,30 @@ async fn info(State(backend): State<Arc<Backend>>, uri: Uri) -> axum::Json<Value
     axum::Json(json!({ "version": "0.0.0-dev", "chains": [chain] }))
 }
 
-async fn read(
-    State(backend): State<Arc<Backend>>,
-    uri: Uri,
-    Path(rest): Path<String>,
-) -> axum::Json<Value> {
+/// The refusal of a `minBlock` above the mock's block (BACKEND_API 1.4, 1.5: `409`, `-1007`, `details.syncedBlock`).
+fn not_synced(uri: &Uri) -> Option<Response> {
+    let min_block = parameter(uri, "minBlock")?.parse::<u64>().unwrap();
+    let details = json!({ "syncedBlock": BLOCK });
+    (min_block > BLOCK).then(|| error(StatusCode::CONFLICT, -1007, "not_synced", details))
+}
+
+async fn read(State(backend): State<Arc<Backend>>, uri: Uri, Path(rest): Path<String>) -> Response {
     backend.record(&uri);
+    if let Some(param) = requests::refused_parameter(&rest, &uri) {
+        return malformed(&param);
+    }
+    if let Some(refused) = not_synced(&uri) {
+        return refused;
+    }
     let answer = match rest.as_str() {
-        "exchangeInfo" => json!({
-            "view": view(),
-            "listing": { "fee": "0", "feeFloorPpm": 100, "makerBps": 5_000, "pairs": [] },
-            "markets": [market()],
-        }),
+        "exchangeInfo" => {
+            let (markets, next) = market_page(&uri, [market(), proprietary_market()]);
+            json!({
+                "view": view(),
+                "listing": { "fee": "0", "feeFloorPpm": 100, "makerBps": 5_000, "pairs": [] },
+                "markets": markets, "next": next,
+            })
+        }
         "ticker/24hr" => one_or_all(&uri, day()),
         "ticker/price" => one_or_all(
             &uri,
@@ -136,16 +203,39 @@ async fn read(
             "2500.100000000000000000", "100000000000000000", 1_700_002_799_999_u64, "250010000", 1,
         ]] }),
         "quote" => quote(),
-        wallet => wallet_read(wallet)
-            .unwrap_or_else(|| json!({ "code": -1121, "msg": "unknown path", "details": null })),
+        "account" => match account(&uri) {
+            Some(answer) => answer,
+            None => return malformed("tokens"),
+        },
+        "brokers" => brokers(&uri),
+        wallet => match wallet_read(wallet) {
+            Some(answer) => answer,
+            None => return error(StatusCode::NOT_FOUND, -1121, "unknown path", Value::Null),
+        },
     };
-    axum::Json(answer)
+    axum::Json(answer).into_response()
 }
 
 /// An account's address, `0x` and 40 hex digits: the wallet is `0xc`, its Broker clones `0xd` and `0xe`, the latter's
 /// FlipStrategy `0xf`; another wallet is `0x1c`, its Broker clone `0x1d`.
 fn address(n: u64) -> String {
     format!("0x{n:040x}")
+}
+
+/// The id of market 1's pool order at `pos` (BACKEND_API 1.2: `pos | tag << 206`, 64 hex digits), its tag that of
+/// version 1 at 500 ppm and a maker share of 10,000 (OLO_INDEXING 1.4): `1 << 240 | 500 << 220 | 10,000 << 206`.
+fn order_id(pos: u64) -> String {
+    format!("0x0001001f49c4{pos:052x}")
+}
+
+/// The name of market 1's pool order at `pos` (BACKEND_API 1.2, "An order's name").
+fn pool_name(pos: u64) -> Value {
+    json!({ "kind": "pool", "version": 1, "pos": pos, "slot": null, "index": null })
+}
+
+/// The name of market 1's slot 7, whole (BACKEND_API 1.2).
+fn slot_name() -> Value {
+    json!({ "kind": "slot", "version": 1, "pos": null, "slot": 7, "index": null })
 }
 
 /// A transaction's hash.
@@ -157,15 +247,15 @@ fn hash(n: u64) -> String {
 /// what it holds open, at its close once closed.
 fn bid(open: bool) -> Value {
     let (status, closed) = if open {
-        ("NEW", 1_699_999_000_000_u64)
+        ("NEW", Value::Null)
     } else {
-        ("CANCELED", 1_699_999_600_000_u64)
+        ("CANCELED", json!(1_699_999_600_000_u64))
     };
     json!({
-        "orderId": "1", "marketId": 1, "version": 1, "kind": "pool", "pos": 1, "slot": null, "index": null,
+        "orderId": order_id(1), "marketId": 1, "version": 1, "kind": "pool", "pos": 1, "slot": null, "index": null,
         "side": "BUY", "type": "LIMIT", "timeInForce": "GTC", "price": "2499.900000000000000000",
         "tick": 26_249_990, "origQty": "1500000000000000000", "executedQty": "0", "status": status,
-        "claimable": "0", "time": 1_699_999_000_000_u64, "updateTime": closed, "tx": format!("0x{:064x}", 8),
+        "claimable": "0", "time": 1_699_999_000_000_u64, "closedTime": closed, "tx": format!("0x{:064x}", 8),
         "maker": address(0xc), "flipPending": false, "orderListId": null,
     })
 }
@@ -200,10 +290,10 @@ fn leg(bid: bool) -> Value {
         )
     };
     json!({
-        "orderId": pos.to_string(), "marketId": 1, "version": 1, "kind": "pool", "pos": pos, "slot": null,
+        "orderId": order_id(pos), "marketId": 1, "version": 1, "kind": "pool", "pos": pos, "slot": null,
         "index": null, "side": side, "type": "LIMIT", "timeInForce": "GTC", "price": price,
         "tick": tick, "origQty": orig, "executedQty": executed, "status": status, "claimable": executed,
-        "time": 1_699_600_000_000_u64, "updateTime": 1_699_600_000_000_u64, "tx": hash(0xa),
+        "time": 1_699_600_000_000_u64, "closedTime": null, "tx": hash(0xa),
         "maker": address(0xe), "flipPending": !bid, "orderListId": order_list_id(),
     })
 }
@@ -278,7 +368,7 @@ fn trades(uri: &Uri) -> Value {
     let fill = json!({
         "id": "99.3.0", "marketId": 1, "price": BEST_ASK.1, "tick": BEST_ASK.0, "base": "100000000000000000",
         "quote": "250010000", "time": 1_699_999_990_000_u64, "isBuyerMaker": false, "tx": hash(7),
-        "taker": address(0xc), "maker": address(0x1d), "makerOwner": address(0x1c), "rebate": "125005", "version": 1,
+        "takerOwner": address(0xc), "maker": address(0x1d), "makerOwner": address(0x1c), "rebate": "125005", "version": 1,
     });
     let from = parameter(uri, "fromBlock").map(|b| b.parse::<u64>().unwrap());
     let (trades, next) = match (parameter(uri, "after"), from) {
@@ -294,11 +384,11 @@ fn trades(uri: &Uri) -> Value {
 fn history() -> Value {
     json!({ "view": view(), "asOfBlock": BLOCK, "next": null, "rows": [
         { "kind": "fill", "id": "99.4.0.0", "time": 1_699_999_995_000_u64, "tx": hash(0xb), "marketId": 1,
-          "version": 1, "order": { "kind": "pool", "pos": 3, "slot": null, "index": null }, "side": "SELL",
+          "version": 1, "order": pool_name(3), "side": "SELL",
           "tick": PAIR_ASK.0, "price": PAIR_ASK.1, "base": "200000000000000000", "quote": "500400000",
           "rebate": "250200" },
         { "kind": "batch_settle", "id": "95.1.0.0", "time": 1_699_999_500_000_u64, "tx": hash(0x5), "marketId": 1,
-          "version": 1, "slot": 7, "orders": 2, "base": "300000000000000000", "quote": "0", "fee": "37500",
+          "version": 1, "order": slot_name(), "orders": 2, "base": "300000000000000000", "quote": "0", "fee": "37500",
           "rebate": "37500" },
         { "kind": "pair_hosted", "id": "90.2.0.0", "time": 1_699_600_000_000_u64, "tx": hash(0xa), "marketId": 1,
           "version": 1, "orderListId": order_list_id(), "clone": address(0xe), "pairId": 1,
@@ -330,13 +420,13 @@ fn rebates() -> Value {
         "lifetime": { "paid": "37500", "unclaimed": "250200" },
         "unclaimed": [{ "kind": "unclaimed", "block": 99, "logIndex": 4, "subIndex": 0,
             "time": 1_699_999_995_000_u64, "tx": hash(0xb), "marketId": 1, "version": 1,
-            "order": { "kind": "pool", "pos": 3, "slot": null, "index": null }, "side": "SELL", "tick": PAIR_ASK.0,
+            "order": pool_name(3), "side": "SELL", "tick": PAIR_ASK.0,
             "price": PAIR_ASK.1, "filled": "200000000000000000", "orders": 1, "rebate": "250200", "call": null,
             "savedVsTaking": saved("400000", "250200", "650200") }],
         "unclaimedComplete": true,
         "rows": [{ "kind": "batch_settle", "block": 95, "logIndex": 1, "subIndex": 0,
             "time": 1_699_999_500_000_u64, "tx": hash(0x5), "marketId": 1, "version": 1,
-            "order": { "kind": "batch", "pos": null, "slot": 7, "index": null }, "side": null, "tick": null,
+            "order": slot_name(), "side": null, "tick": null,
             "price": null, "filled": "300000000000000000", "orders": 2, "rebate": "37500",
             "call": { "block": 94, "logIndex": 2 }, "savedVsTaking": saved("60000", "37500", "97500") }],
         "next": null,
@@ -356,30 +446,69 @@ fn usdc_row() -> Value {
             { "address": address(0xd), "book": null, "claimable": "0" },
             { "address": address(0xe), "book": "0", "claimable": "0" },
         ],
-        "allowances": { "book": null, "router": null, "clones": {} },
+        "allowances": { "book": null, "router": null },
     })
 }
 
-/// A wallet's reads (BACKEND_API 4.3-4.5, 5.1, 5.3, 5.4): its account, its orders, its trades, its history, its Flip
-/// to Make pairs, its Broker clones and its rebates.
+/// WETH's row of `account` (BACKEND_API 5.1): what the pair's ask leg holds, 0.3 WETH; the book balance unknown, as
+/// 0xd's part is not current (IS ALGORITHMS 7.2); nothing flip-pending in WETH, as the ask leg's fill pays USDC.
+fn weth_row() -> Value {
+    json!({
+        "tokenId": 1, "token": address(0xa), "symbol": "WETH",
+        "wallet": { "amount": "5000000000000000000", "block": BLOCK, "hash": hash(BLOCK) },
+        "native": null, "book": null, "claimable": "0", "locked": "300000000000000000", "internal": null,
+        "flipPending": "0",
+        "accounts": [
+            { "address": address(0xc), "book": "0", "claimable": "0" },
+            { "address": address(0xd), "book": null, "claimable": "0" },
+            { "address": address(0xe), "book": "0", "claimable": "0" },
+        ],
+        "allowances": { "book": null, "router": null },
+    })
+}
+
+/// `account` (BACKEND_API 5.1): the rows of the tokens that `tokens` names, or without it of market 1's two, by token
+/// id; none when it names another, which is no market's and which the wallet does not hold.
+fn account(uri: &Uri) -> Option<Value> {
+    let mut rows = vec![weth_row(), usdc_row()];
+    if let Some(tokens) = parameter(uri, "tokens") {
+        let mut named = requests::named_tokens(&tokens);
+        named.iter_mut().for_each(|t| t.make_ascii_lowercase());
+        let known = |t: &&str| rows.iter().any(|r| r["token"] == *t);
+        if !named.iter().all(|t| known(&t.as_str())) {
+            return None;
+        }
+        rows.retain(|r| named.iter().any(|t| r["token"] == t.as_str()));
+    }
+    Some(json!({ "view": view(), "address": address(0xc), "asOfBlock": BLOCK, "balances": rows }))
+}
+
+/// `brokers` (BACKEND_API 5.3): the page of the wallet's two Broker clones that the request asks for, by address, those
+/// above `after`.
+fn brokers(uri: &Uri) -> Value {
+    let mut clones = vec![
+        json!({
+            "clone": address(0xd), "paused": false, "createdTime": 1_699_000_000_000_u64, "homeMarketId": 1,
+            "strategy": null, "delegates": [],
+        }),
+        json!({
+            "clone": address(0xe), "paused": false, "createdTime": 1_699_500_000_000_u64, "homeMarketId": 1,
+            "strategy": { "address": address(0xf), "enabled": true, "minEligibleFilled": "10000000000000000" },
+            "delegates": [],
+        }),
+    ];
+    if let Some(after) = parameter(uri, "after") {
+        let after = after.to_ascii_lowercase();
+        clones.retain(|c| c["clone"].as_str() > Some(after.as_str()));
+    }
+    let (brokers, next) = first_page(uri, clones, "clone");
+    json!({ "view": view(), "asOfBlock": BLOCK, "brokers": brokers, "next": next })
+}
+
+/// A wallet's reads but `account` and `brokers` (BACKEND_API 4.3-4.5, 5.4): its orders, its trades, its history, its
+/// Flip to Make pairs and its rebates.
 fn wallet_read(rest: &str) -> Option<Value> {
     Some(match rest {
-        // WETH's row: what the pair's ask leg holds, 0.3 WETH; the book balance unknown, as 0xd's part is not current
-        // (IS ALGORITHMS 7.2); nothing flip-pending in WETH, as the ask leg's fill pays USDC.
-        "account" => {
-            json!({ "view": view(), "address": format!("0x{:040x}", 0xc), "asOfBlock": BLOCK, "balances": [{
-            "tokenId": 1, "token": format!("0x{:040x}", 0xa), "symbol": "WETH",
-            "wallet": { "amount": "5000000000000000000", "block": BLOCK, "hash": format!("0x{:064x}", BLOCK) },
-            "native": null, "book": null, "claimable": "0", "locked": "300000000000000000", "internal": null,
-            "flipPending": "0",
-            "accounts": [
-                { "address": address(0xc), "book": "0", "claimable": "0" },
-                { "address": address(0xd), "book": null, "claimable": "0" },
-                { "address": address(0xe), "book": "0", "claimable": "0" },
-            ],
-            "allowances": { "book": null, "router": null, "clones": {} },
-        }, usdc_row()] })
-        }
         "openOrders" => {
             json!({ "asOfBlock": BLOCK, "next": null, "orders": [bid(true), leg(true), leg(false)] })
         }
@@ -389,21 +518,13 @@ fn wallet_read(rest: &str) -> Option<Value> {
             { "id": "99.3.0", "isMaker": true, "isBuyer": true, "marketId": 1, "price": "2499.900000000000000000",
               "tick": 26_249_990, "base": "100000000000000000", "quote": "249990000", "rebate": "12499",
               "time": 1_699_999_990_000_u64, "tx": format!("0x{:064x}", 7),
-              "order": { "kind": "pool", "pos": 1, "slot": null, "index": null }, "version": 1 },
+              "order": pool_name(1), "version": 1 },
             { "id": "98.1", "isMaker": false, "isBuyer": false, "marketId": 1,
               "averagePrice": "2500.100000000000000000", "firstPrice": "2500.100000000000000000",
               "firstTick": 26_250_010, "lastPrice": "2500.100000000000000000", "lastTick": 26_250_010,
               "base": "100000000000000000", "quote": "250010000", "fee": "125005", "time": 1_699_999_980_000_u64,
               "tx": format!("0x{:064x}", 6), "version": 1 },
         ] }),
-        "brokers" => json!({ "view": view(), "asOfBlock": BLOCK, "brokers": [{
-            "clone": format!("0x{:040x}", 0xd), "paused": false, "createdTime": 1_699_000_000_000_u64,
-            "homeMarketId": 1, "strategy": null, "delegates": [],
-        }, {
-            "clone": address(0xe), "paused": false, "createdTime": 1_699_500_000_000_u64, "homeMarketId": 1,
-            "strategy": { "address": address(0xf), "enabled": true, "minEligibleFilled": "10000000000000000" },
-            "delegates": [],
-        }] }),
         "history" => history(),
         "openOrderList" => {
             json!({ "view": view(), "asOfBlock": BLOCK, "orderLists": [order_list()] })
@@ -413,13 +534,16 @@ fn wallet_read(rest: &str) -> Option<Value> {
     })
 }
 
-/// A buy of 0.1 WETH at the ask (BACKEND_API 3.4): one fill, a 0.05% fee, the bounds of a wallet's take.
+/// A buy of 0.1 WETH at the ask (BACKEND_API 3.4): one fill of a pool order, 78,800 gas (3.3: 72,600, and 6,200 for the
+/// order, TRANSACTIONS 3), a 0.05% fee, no flip, the bounds of a wallet's take.
 fn quote() -> Value {
     json!({
         "view": view(), "marketId": 1, "version": 1,
-        "fills": [{ "tick": 26_250_010, "base": "100000000000000000", "quote": "250010000" }],
-        "amountIn": "250135005", "amountOut": "100000000000000000", "averagePrice": "2500.100000000000000000",
-        "fee": "125005",
+        "estimated": {
+            "fills": [{ "tick": 26_250_010, "base": "100000000000000000", "quote": "250010000" }], "flips": [],
+            "amountIn": "250135005", "amountOut": "100000000000000000", "averagePrice": "2500.100000000000000000",
+            "fee": "125005", "gas": 78_800,
+        },
         "suggestedBounds": { "limitTick": 26_250_030, "maxIn": "250155005", "minOut": "100000000000000000",
                              "maxExtraOut": "0" },
     })
@@ -441,7 +565,7 @@ async fn stream(mut socket: WebSocket) {
         json!({ "result": null, "id": request["id"] }),
         json!({ "stream": "1@trade", "view": next, "data": {
             "id": "101.0.0", "marketId": 1, "price": BEST_BID.1, "tick": BEST_BID.0, "base": "100000000000000000",
-            "quote": "249990000", "time": 0, "isBuyerMaker": true, "tx": hash(9), "taker": address(0x1c),
+            "quote": "249990000", "time": 0, "isBuyerMaker": true, "tx": hash(9), "takerOwner": address(0x1c),
             "maker": address(0xc), "makerOwner": address(0xc), "rebate": "124995", "version": 1,
         } }),
         json!({ "stream": "1@depth", "view": next, "data": {
@@ -461,39 +585,60 @@ async fn stream(mut socket: WebSocket) {
     while let Some(Ok(_)) = socket.recv().await {}
 }
 
-/// A build (BACKEND_API 3.6) at the mock's block: `409 not_synced` (1.4, 1.5: `-1007`, `details.syncedBlock`) when its
-/// `minBlock` is above it, else a preview naming the mock's missing bounds when it has some, else the transactions the
-/// test gave, or one main transaction to the book, whatever the body asked.
-async fn build(State(backend): State<Arc<Backend>>, uri: Uri) -> Response {
+/// A build's `transactions` as one EIP-5792 request (BACKEND_API 3.6, `batch`): that standard's encoding, its chain and
+/// its values in hex.
+fn batch(transactions: &Value) -> Value {
+    let calls: Vec<Value> = (transactions.as_array().unwrap().iter())
+        .map(|tx| {
+            let value: u128 = tx["value"].as_str().unwrap().parse().unwrap();
+            json!({ "to": tx["to"], "value": format!("{value:#x}"), "data": tx["data"] })
+        })
+        .collect();
+    json!({ "version": "2.0.0", "chainId": format!("{CHAIN:#x}"), "from": transactions[0]["from"],
+            "atomicRequired": false, "calls": calls })
+}
+
+/// A build (BACKEND_API 3.6) at the mock's block: refused for a field its request may not carry (1.5), for a bound its
+/// request does not read, then for those it lacks (TRANSACTIONS 1), and at a `minBlock` above that block; else the
+/// transactions the test gave, or one main transaction to the book, of the body's `from`.
+async fn build(
+    State(backend): State<Arc<Backend>>,
+    uri: Uri,
+    Path(rest): Path<String>,
+    axum::Json(body): axum::Json<Value>,
+) -> Response {
     backend.record(&uri);
-    let min_block = uri.query().and_then(|q| {
-        q.split('&')
-            .find_map(|p| p.strip_prefix("minBlock="))
-            .and_then(|b| b.parse::<u64>().ok())
-    });
-    if min_block.is_some_and(|b| b > BLOCK) {
-        let body =
-            json!({ "code": -1007, "msg": "not_synced", "details": { "syncedBlock": BLOCK } });
-        return (StatusCode::CONFLICT, axum::Json(body)).into_response();
+    backend.bodies.lock().unwrap().push(body.clone());
+    if let Some(field) = requests::refused_field(&rest, &body) {
+        return malformed(&field);
     }
-    if let Some(missing) = backend.missing.lock().unwrap().clone() {
-        return axum::Json(json!({
-            "view": view(), "transactions": null, "enforced": null, "estimated": null, "simulation": null,
-            "simulationSkipped": null, "intent": {}, "missing": missing,
-        }))
-        .into_response();
+    if let Some(bound) = requests::unread_bound(&rest, &body) {
+        let details = json!({ "constraint": bound });
+        return error(StatusCode::BAD_REQUEST, -1013, "unenforceable", details);
+    }
+    let missing = requests::missing_bounds(&rest, &body);
+    if !missing.is_empty() {
+        let msg = format!("{} are required", missing.join(" and "));
+        let details = json!({ "param": missing[0], "missing": missing });
+        return error(StatusCode::BAD_REQUEST, -1100, &msg, details);
+    }
+    if let Some(refused) = not_synced(&uri) {
+        return refused;
     }
     let transactions = backend.transactions.lock().unwrap().clone().unwrap_or_else(|| {
         json!([{
-            "kind": "main", "chainId": CHAIN, "from": format!("0x{:040x}", 0xc), "to": format!("0x{:040x}", BOOK),
-            "value": "0", "data": "0x00",
+            "kind": "main", "chainId": CHAIN, "from": body["from"], "to": format!("0x{:040x}", BOOK), "value": "0",
+            "data": "0x00",
         }])
     });
     axum::Json(json!({
         "view": view(),
+        "batch": batch(&transactions),
         "transactions": transactions,
-        "enforced": null, "estimated": null, "simulation": null, "simulationSkipped": null, "intent": {},
-        "missing": [],
+        "enforced": { "limitTick": null, "maxIn": null, "minOut": null, "deadline": null },
+        "estimated": null, "crosses": null, "expectedOrder": null,
+        "simulation": { "ok": true, "block": BLOCK, "failed": null, "revertReason": null, "gasUsed": 50_000,
+                        "insufficientBalance": [] },
     }))
     .into_response()
 }

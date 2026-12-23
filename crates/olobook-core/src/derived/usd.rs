@@ -4,16 +4,17 @@
 //! (SYNC.md 5.3) is no stablecoin S of any candidate, and any USD amount that divides by its 10^decimals is none (3,
 //! 4). The client settings are CONFIG.md 4.
 
-use alloy_primitives::{Address, U256};
+use alloy_primitives::Address;
+use num_bigint::BigUint;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::derived::error::DerivedError;
-use crate::derived::rational::Rational;
+use crate::derived::rational::{Rational, ten_to};
 use crate::protocol::grid::quote_down;
 use crate::protocol::ids::{MarketId, TokenId};
 use crate::state::DeploymentState;
 use crate::state::formulas::hourly::open_order;
-use crate::state::formulas::price::{mid, price};
+use crate::state::formulas::price::{add, big, mid, price};
 use crate::state::types::Market;
 
 /// `usdBandBps`'s scale: a band of `b / 10^4` (ALGORITHMS.md 4 step 3).
@@ -208,21 +209,22 @@ fn depth(
     let scale = ten_to(d);
     let bids = side_value(state, market.market_id, true, stable, |p| *p >= low)?;
     let asks = side_value(state, market.market_id, false, stable, |p| *p <= high)?;
-    let bids = Rational::amount(bids).div(&scale)?;
-    let asks = Rational::amount(asks).div(&scale)?;
+    let bids = Rational::integer(bids).div(&scale)?;
+    let asks = Rational::integer(asks).div(&scale)?;
     Ok(bids.min(asks))
 }
 
 /// A side's value in the stablecoin over its resting orders whose price is in the band: X/S `Σ quoteDown(open, t)`,
-/// S/X `Σ open` (ALGORITHMS.md 4 step 3). Levels come best first, so the walk stops at the first one outside.
+/// S/X `Σ open` (ALGORITHMS.md 4 step 3), unbounded (1.1). Levels come best first, so the walk stops at the first one
+/// outside.
 fn side_value(
     state: &DeploymentState,
     market: MarketId,
     is_bid: bool,
     stable: StableSide,
     in_band: impl Fn(&Rational) -> bool,
-) -> Result<U256, DerivedError> {
-    let mut value = U256::ZERO;
+) -> Result<BigUint, DerivedError> {
+    let mut value = BigUint::ZERO;
     for ((_, _, tick), level) in state.levels(market, is_bid) {
         if !in_band(&Rational::of_ratio(&price(*tick)?)) {
             break;
@@ -235,11 +237,7 @@ fn side_value(
                 StableSide::Quote => quote_down(open, tick)?,
                 StableSide::Base => open,
             };
-            value = value
-                .checked_add(part)
-                .ok_or(crate::protocol::error::ArithmeticError {
-                    op: "a side's value",
-                })?;
+            value = add(&value, &big(part), "a side's value")?;
         }
     }
     Ok(value)
@@ -276,11 +274,6 @@ pub(crate) fn decimals(
         .token(token)
         .ok_or(DerivedError::UnknownToken(token))?;
     Ok(found.decimals)
-}
-
-/// `10^decimals` as a rational.
-fn ten_to(decimals: u8) -> Rational {
-    Rational::integer(num_bigint::BigInt::from(10u8).pow(u32::from(decimals)))
 }
 
 #[cfg(test)]

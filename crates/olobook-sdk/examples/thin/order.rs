@@ -19,7 +19,7 @@
 //!
 //! Environment: `OLO_BOOK` and `OLO_ROUTER` (required: the chain's book and router), `OLO_BROKER_FACTORY` (its Broker
 //! factory, optional), `OLO_WETH_ID` (the book's id of the router's WETH, optional), `RPC_URL` (required: the chain's JSON-RPC, which the checks read), `OLO_API` (default
-//! `https://api.limitorder.org`), `OLO_CHAIN` (1, 4663 or 8453; default 1), `OLO_MARKET` (a market id; default the
+//! `https://api.limitorder.org`), `OLO_CHAIN` (1, 56, 4663 or 8453; default 1), `OLO_MARKET` (a market id; default the
 //! first default market), `PRIVATE_KEY` (with `--send` only).
 
 #![expect(clippy::print_stdout, reason = "an example prints what it does")]
@@ -34,7 +34,7 @@ use endpoints::Error;
 use olobook_core::protocol::ids::{MarketId, Tick, TokenId};
 use olobook_core::protocol::intent::{ConfirmedBounds, Side};
 use olobook_sdk::backend::BackendSource;
-use olobook_sdk::backend::types::DepthQuery;
+use olobook_sdk::backend::types::{DepthQuery, MarketPage};
 use olobook_sdk::facts::ChainConfig;
 use olobook_sdk::rpc::Rpc;
 use olobook_sdk::signer::Signer;
@@ -89,13 +89,15 @@ pub(crate) fn contracts(
 
 /// The market (`market`, or the first default one): its id, maker tick spacing and minQuote.
 async fn listing(api: &BackendSource, market: Option<u32>) -> Result<(u32, u32, U256), Error> {
-    let info = api.exchange_info(false, None).await?;
+    let info = api
+        .exchange_info(false, MarketPage::default(), None)
+        .await?;
     let m = info
         .value
         .markets
         .into_iter()
         .find(|m| market.map_or(m.default, |id| m.market_id == MarketId(id)))
-        .ok_or("no such market")?;
+        .ok_or("no such market on the first page")?;
     println!("market #{} {}", m.market_id, m.symbol);
     Ok((m.market_id.0, m.tick_spacing, m.min_quote))
 }
@@ -135,7 +137,7 @@ pub(crate) async fn run<S: Signer>(
         ..ConfirmedBounds::default()
     };
     println!("LIMIT_MAKER bid of {quantity} base wei at tick {tick} from {from}");
-    let txs = client.prepare(&intent, &bounds).await?; // POST order/build
+    let txs = client.prepare(&intent, &bounds, None).await?; // POST order/build
     for tx in &txs {
         println!(
             "  {:?} to {} value {}, {} bytes of data",

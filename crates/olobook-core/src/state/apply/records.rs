@@ -1,9 +1,11 @@
 //! What every order record shares (EVENTS.md 1.7, 1.8; OLO_INDEXING 5.4): the per-token proceeds and refunds, the
-//! status of a live record, a settle's amounts, and the fee pot it feeds (OLO_INDEXING 5.5). Amounts are checked:
-//! a sum past 256 bits is an error, never a wrap (CONTRIBUTING.md R18).
+//! status of a live record, a settle's amounts, and the fee pot it feeds (OLO_INDEXING 5.5). Amounts the book holds too
+//! are checked: a sum past 256 bits is an error, never a wrap (CONTRIBUTING.md R18); a record's totals of proceeds,
+//! refunds and maker parts, which it does not hold, are held at 2^256 − 1 (EVENTS.md 1.5).
 
 use alloy_primitives::U256;
 
+use crate::protocol::amount::held_add;
 use crate::protocol::error::ArithmeticError;
 use crate::protocol::ids::TokenId;
 use crate::state::apply::context::LogAt;
@@ -21,12 +23,12 @@ pub(crate) fn sub(a: U256, b: U256, op: &'static str) -> Result<U256, Arithmetic
     a.checked_sub(b).ok_or(ArithmeticError { op })
 }
 
-/// The per-token totals of a record (EVENTS.md 1.7), by its side at the moment.
+/// The lifetime totals of a record (EVENTS.md 1.7), per token by its side at the moment, held at 2^256 − 1 (1.5).
 pub(crate) trait Totals {
     /// add_proceeds(r, x): an ask's quote, a bid's base.
-    fn add_proceeds(&mut self, x: U256) -> Result<(), ArithmeticError>;
+    fn add_proceeds(&mut self, x: U256);
     /// add_refund(r, x): an ask's base, a bid's quote.
-    fn add_refund(&mut self, x: U256) -> Result<(), ArithmeticError>;
+    fn add_refund(&mut self, x: U256);
     /// A settle paid to the record: `unclaimed −= f`, `claimed_total += f`, its proceeds, `maker_part_total += part`.
     fn pay(&mut self, filled: U256, proceeds: U256, part: U256) -> Result<(), ArithmeticError>;
 }
@@ -34,29 +36,29 @@ pub(crate) trait Totals {
 macro_rules! totals {
     ($($record:ty),*) => {$(
         impl Totals for $record {
-            fn add_proceeds(&mut self, x: U256) -> Result<(), ArithmeticError> {
-                if self.is_bid {
-                    self.proceeds_base_total = add(self.proceeds_base_total, x, "proceeds")?;
+            fn add_proceeds(&mut self, x: U256) {
+                let total = if self.is_bid {
+                    &mut self.proceeds_base_total
                 } else {
-                    self.proceeds_quote_total = add(self.proceeds_quote_total, x, "proceeds")?;
-                }
-                Ok(())
+                    &mut self.proceeds_quote_total
+                };
+                *total = held_add(*total, x);
             }
 
-            fn add_refund(&mut self, x: U256) -> Result<(), ArithmeticError> {
-                if self.is_bid {
-                    self.refunded_quote_total = add(self.refunded_quote_total, x, "refunds")?;
+            fn add_refund(&mut self, x: U256) {
+                let total = if self.is_bid {
+                    &mut self.refunded_quote_total
                 } else {
-                    self.refunded_base_total = add(self.refunded_base_total, x, "refunds")?;
-                }
-                Ok(())
+                    &mut self.refunded_base_total
+                };
+                *total = held_add(*total, x);
             }
 
             fn pay(&mut self, filled: U256, proceeds: U256, part: U256) -> Result<(), ArithmeticError> {
                 self.unclaimed = sub(self.unclaimed, filled, "unclaimed")?;
                 self.claimed_total = add(self.claimed_total, filled, "claimed")?;
-                self.add_proceeds(proceeds)?;
-                self.maker_part_total = add(self.maker_part_total, part, "maker parts")?;
+                self.add_proceeds(proceeds);
+                self.maker_part_total = held_add(self.maker_part_total, part);
                 Ok(())
             }
         }

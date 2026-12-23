@@ -1,14 +1,15 @@
-//! What the chain holds of one main call (TRANSACTIONS 2's table): a router swap's `amountIn`, `amountOut` and
-//! deadline; a take's bounds derived from its entries' ticks ("Price": every fill at its entry's tick or better, one
-//! rounding on the exact sum, OLO_INDEXING 3); a takeThenRest's fills and rest at its limit; an order's escrow, an
-//! amend's whole (OLO_INDEXING 1.2: an ask's stored base, a bid's `quoteUp(stored, tick)`); a ladder's escrows on each
-//! side; a deposit's amount. Prices are `P(t) = m × 10^(d − 43)` (OLO_INDEXING 1.2), in exact wide integers.
+//! What the chain holds of one main call (TRANSACTIONS 2's table): `amountIn`, `amountOut` and the deadline of a router
+//! call of one take, a `swap` or a `swapRoute` of one hop; a take's bounds derived from its entries' ticks ("Price":
+//! every fill at its entry's tick or better, one rounding on the exact sum, OLO_INDEXING 3); a takeThenRest's fills and
+//! rest at its limit; an order's escrow, an amend's whole (OLO_INDEXING 1.2: an ask's stored base, a bid's
+//! `quoteUp(stored, tick)`); a ladder's escrows on each side; a deposit's amount. Prices are `P(t) = m × 10^(d − 43)`
+//! (OLO_INDEXING 1.2), in exact wide integers.
 
 use alloy_primitives::{Address, U256, U512};
 
 use crate::protocol::amount::{div_wide, mul_wide, narrow, pow10_wide};
 use crate::protocol::batch_word::BatchKind;
-use crate::protocol::calls::{BookCall, BrokerCall, Call, RouterCall};
+use crate::protocol::calls::{BookCall, BrokerCall, Call};
 use crate::protocol::error::ArithmeticError;
 use crate::protocol::grid::{MAX_TICK, MIN_MAKER_TICK, Stored, price, quote_up};
 use crate::protocol::ids::Tick;
@@ -133,15 +134,17 @@ impl From<ArithmeticError> for Underived {
 /// What the chain holds of `call`; `order_side` an amended pool order's side, which its params do not carry.
 pub(crate) fn enforced(call: &Call, order_side: Option<bool>) -> Result<Held, Underived> {
     match call {
-        Call::Router(RouterCall::Swap(s)) => {
-            let buy = s.take.buy_base;
-            let worst = worst_tick(&s.list, buy)?;
+        Call::Router(router) => {
+            let t = router
+                .one_take()
+                .ok_or(Underived::Form("a route of more hops or a permit entry"))?;
+            let buy = t.take.buy_base;
             Ok(Held {
-                limit: Some((worst, buy)),
-                spend: Spend::input(buy, s.amounts.amount_in),
-                min_out: Some(s.amounts.amount_out),
-                deadline: Some(s.dest.deadline),
-                take: Some(take_amounts(&s.take)),
+                limit: Some((worst_tick(t.list, buy)?, buy)),
+                spend: Spend::input(buy, t.amounts.amount_in),
+                min_out: Some(t.amounts.amount_out),
+                deadline: Some(t.dest.deadline),
+                take: Some(take_amounts(t.take)),
             })
         }
         Call::Book(BookCall::Op(op)) | Call::Broker(BrokerCall::Op { op, .. }) => {
@@ -159,11 +162,6 @@ pub(crate) fn enforced(call: &Call, order_side: Option<bool>) -> Result<Held, Un
             token: *token,
             amount: U256::ZERO,
         })),
-        Call::Router(
-            RouterCall::SwapRoute { .. }
-            | RouterCall::SwapWithPermit(..)
-            | RouterCall::SwapRouteWithPermit { .. },
-        ) => Err(Underived::Form("a route or a permit entry")),
         Call::Book(
             BookCall::TakeAndPay { .. } | BookCall::Multicall { .. } | BookCall::WithdrawTo { .. },
         )

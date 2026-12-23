@@ -2,6 +2,7 @@
 
 use alloy_primitives::{Address, U256};
 
+use crate::protocol::amount::held_next;
 use crate::protocol::batch_word::{BatchKind, MainWord, SubOrder};
 use crate::protocol::ids::Ordinal;
 use crate::state::apply::batch::amounts::{IndexAmounts, Sets, amount};
@@ -135,9 +136,7 @@ impl Call<'_> {
         record
             .pay(amounts.fills, amounts.proceeds, amounts.part)
             .map_err(|e| at.arithmetic(e))?;
-        record
-            .add_refund(amounts.refund)
-            .map_err(|e| at.arithmetic(e))?;
+        record.add_refund(amounts.refund);
         let paid = Settle {
             filled: amounts.fills,
             fee: amounts.fee,
@@ -157,10 +156,7 @@ impl Call<'_> {
             record.q = new_sub.q;
             record.is_bid = new_bid;
             record.open = amounts.stored;
-            record.modifications = record
-                .modifications
-                .checked_add(1)
-                .ok_or(at.state("a record's modifications past 2^32 − 1"))?;
+            record.modifications = held_next(record.modifications);
             record.status =
                 batch_status(&record).ok_or(at.state("a modified sub-order with nothing open"))?;
             if !keeps_place(at, (old_sub, old_bid), (new_sub, new_bid))? {

@@ -14,6 +14,7 @@ use crate::wire::{self, WireError};
 
 /// A value of each of a pair's legs (BACKEND_API 4.5 `{ bid, ask }`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Legs<T> {
     /// The bid leg's.
     pub bid: T,
@@ -35,6 +36,7 @@ impl<T> Legs<T> {
 
 /// A leg that holds an order (BACKEND_API 4.5 `orders`).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct OrderListLeg {
     /// The order, as 4.3 writes one.
     pub order: Order,
@@ -57,6 +59,7 @@ impl OrderListLeg {
 /// A JIT order a flip of a pair would add now (BACKEND_API 4.5 `pending`): on the other leg's side at its tick, in the
 /// market's current version.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct PendingFlip {
     /// Its side.
     pub side: Side,
@@ -82,6 +85,7 @@ impl PendingFlip {
 
 /// A live Flip to Make pair as an order list of its two legs (BACKEND_API 4.5).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct OrderList {
     /// `"<clone>:<pairId>"` (4.3).
     pub order_list_id: String,
@@ -164,6 +168,7 @@ impl OrderList {
 
 /// A wallet's live Flip to Make pairs (BACKEND_API 4.5), by clone, then pair id; not paged.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct OrderLists {
     /// The block the indexing service was read at.
     pub as_of_block: u64,

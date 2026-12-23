@@ -1,6 +1,7 @@
 //! The engine's errors (OLO_INDEXING 3, the refusals in order): what the book would refuse a take with, and what the
 //! engine cannot build.
 
+use alloy_primitives::U256;
 use thiserror::Error;
 
 use crate::protocol::error::ArithmeticError;
@@ -38,8 +39,10 @@ pub enum TakeRefusal {
     Arithmetic(#[from] ArithmeticError),
 }
 
-/// What the engine cannot build or compute.
+/// What the engine cannot build or compute. New ones may come in a minor version: a caller's match keeps an arm for
+/// others.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
+#[non_exhaustive]
 pub enum EngineError {
     /// A market the state does not hold.
     #[error("unknown market {0}")]
@@ -50,9 +53,28 @@ pub enum EngineError {
     /// The book would refuse the take built.
     #[error("the take is refused: {0}")]
     Refused(#[from] TakeRefusal),
-    /// No listed order fills a unit of the request (OLO_INDEXING 6: a request with nothing executable is refused).
+    /// No order on offer to the request (OLO_INDEXING 6: a request with nothing executable is refused).
     #[error("nothing executable")]
     NothingExecutable,
+    /// Orders on offer, but the request is less than a unit of the best and of any near it (BACKEND_API 1.5).
+    #[error("less than one unit of any order")]
+    BelowUnit,
+    /// No market of a swap's two tokens (BACKEND_API 3.7).
+    #[error("no market of the two tokens")]
+    NoMarket,
+    /// The best take of a swap's input runs out of orders before that is spent (BACKEND_API 3.7).
+    #[error("not enough orders for the input")]
+    InsufficientDepth {
+        /// What that take spends, or less, so that a swap of as much is not refused: 0 when no market has an order, so
+        /// that nothing can be swapped, and none when the few amounts tried found no such amount.
+        max_amount_in: Option<U256>,
+    },
+    /// The router's auto amount, 0, asked for an exact output, which is no amount of an input (BACKEND_API 3.7).
+    #[error("the auto amount is of an exact input")]
+    AutoExactOut,
+    /// A quote that allows more flips than a take may carry, `quote::MAX_FLIPS` (BACKEND_API 1.5, 3.3, `maxFlips`).
+    #[error("maxFlips {0} is more than a take may carry")]
+    TooManyFlips(u8),
     /// An exact output the book cannot meet.
     #[error("the book cannot meet the exact output")]
     Incomplete,

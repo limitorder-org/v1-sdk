@@ -192,3 +192,21 @@ fn a_pairs_best_prices_and_last_price() {
         Some(r(2, 1))
     );
 }
+
+/// Spec: BACKEND_API 1.2 (a `price`: whole quote tokens per whole base token, `P(tick) × 10^(decimals(base) −
+/// decimals(quote))`, rounded down to 18 places and written with exactly 18, `"2.503000000000000000"`); OI 1.2 (tick
+/// 23,550,300: d = 26, m = 250,300, P 2.503e-12)
+#[test]
+fn a_price_is_written_in_whole_tokens_with_18_places() {
+    let p = tick_price(Tick(23_550_300)).unwrap();
+    let written = |base, quote| whole_price(&p, base, quote).unwrap();
+    assert_eq!(written(18, 6), "2.503000000000000000");
+    assert_eq!(written(6, 6), "0.000000000002503000");
+    // 2.503e-24: nothing is left at 18 places. 2.503e12: a whole number.
+    assert_eq!(written(6, 18), "0.000000000000000000");
+    assert_eq!(written(30, 6), "2503000000000.000000000000000000");
+    // 2 / 3 rounded down, not to the nearest.
+    assert_eq!(whole_price(&r(2, 3), 6, 6).unwrap(), "0.666666666666666666");
+    assert_eq!(average_price(U256::from(3u8), U256::from(2u8)), Ok(r(2, 3)));
+    assert!(average_price(U256::ZERO, U256::from(2u8)).is_err());
+}

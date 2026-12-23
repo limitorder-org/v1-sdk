@@ -7,9 +7,10 @@ use alloy_primitives::{Address, U256};
 use super::*;
 use crate::derived::fixtures::*;
 use crate::engine::overlay::SimOrder;
-use crate::engine::quote::{Fixed, TakeQuote, TakeRequest, quote};
+use crate::engine::quote::{TakeQuote, TakeRequest, quote};
 use crate::engine::router::{RouterContext, RouterRefusal, SwapOutcome, replay_route};
 use crate::protocol::ids::{Pos, Tick, VersionNo};
+use crate::protocol::intent::Fixed;
 use crate::protocol::params::{TakeParams, hop};
 use crate::protocol::router_words::{Amounts, Dest, Hop};
 use crate::state::test_support::logs::*;
@@ -48,11 +49,26 @@ fn filled_bid_and_busy_ask_position() -> Chain {
     chain
 }
 
-/// A quote of `fixed` on `view` naming only `keys`.
-fn quote_of(view: &Overlay<'_>, fixed: Fixed, keys: BTreeSet<OrderKey>) -> TakeQuote {
+/// A take of `fixed` on `chain`'s state that may carry flips, by price alone.
+fn quote_of(chain: &Chain, fixed: Fixed) -> TakeQuote {
     let mut req = TakeRequest::new(MarketId(1), fixed, None);
-    req.pick_only = keys;
-    quote(view, &req).unwrap()
+    req.max_flips = 64;
+    quote(&Overlay::new(&chain.state), &req).unwrap()
+}
+
+/// What the flips pending on `chain`'s state add for a sale (bids) or a buy.
+fn pending_on(chain: &Chain, bids: bool, exclude: &BTreeSet<Address>) -> Vec<JitOrder> {
+    pending_in(MarketId(1), chain, bids, exclude)
+}
+
+fn pending_in(
+    market: MarketId,
+    chain: &Chain,
+    bids: bool,
+    exclude: &BTreeSet<Address>,
+) -> Vec<JitOrder> {
+    let pending = pending(&Overlay::new(&chain.state), market, bids, exclude).unwrap();
+    pending.into_iter().map(|(flip, _)| flip).collect()
 }
 
 /// The route of one hop on `chain`'s state as it is: the quote's take, its list, `flips`, the FLIPS bit when
@@ -103,31 +119,27 @@ fn route<'a>(
 #[test]
 fn a_pending_flip_is_an_order_of_a_flips_hop() {
     let chain = filled_ask();
-    let mut view = Overlay::new(&chain.state);
     // A buy consumes asks: the bid leg has no fills to flip into the ask.
-    assert_eq!(
-        place_pending(&mut view, MarketId(1), false, &BTreeSet::new()).unwrap(),
-        vec![]
-    );
+    assert_eq!(pending_on(&chain, false, &BTreeSet::new()), vec![]);
     // The taker's own clone left out.
-    let own = BTreeSet::from([clone()]);
-    assert_eq!(
-        place_pending(&mut view, MarketId(1), true, &own).unwrap(),
-        vec![]
-    );
-    let jit = place_pending(&mut view, MarketId(1), true, &BTreeSet::new()).unwrap();
-    assert_eq!(
-        jit,
-        vec![JitOrder {
-            strategy: strategy(),
-            pair_id: 1,
-            version_tag: 0,
-            probes: REST_PROBES,
-            leg: at(1),
-            is_bid: true,
-        }]
-    );
+    assert_eq!(pending_on(&chain, true, &BTreeSet::from([clone()])), vec![]);
+    let jit = JitOrder {
+        clone: clone(),
+        strategy: strategy(),
+        pair_id: 1,
+        version_tag: 0,
+        is_bid: true,
+        tick: Tick(P1),
+        quantity: u(2_000_000),
+        leg: at(1),
+    };
+    assert_eq!(pending_on(&chain, true, &BTreeSet::new()), vec![jit]);
+    // Of its own market alone.
+    let elsewhere = pending_in(MarketId(2), &chain, true, &BTreeSet::new());
+    assert_eq!(elsewhere, vec![]);
     // The bid leg grown on the view, the clone's order, its owner's by attribution (EVENTS 1.4).
+    let mut view = Overlay::new(&chain.state);
+    assert_eq!(run(&mut view, MarketId(1), &[jit]).unwrap(), vec![jit]);
     assert_eq!(
         view.pool(at(1)),
         Some(SimOrder {
@@ -140,18 +152,19 @@ fn a_pending_flip_is_an_order_of_a_flips_hop() {
         })
     );
     // A sell of 3,000,000 into it at P = 1: quote 3,000,000, fee 900.
-    let q = quote_of(&view, Fixed::BaseIn(u(3_000_000)), keys(&jit));
+    let q = quote_of(&chain, Fixed::BaseIn(u(3_000_000)));
     assert_eq!(
         (q.outcome.base, q.outcome.quote_amount),
         (u(3_000_000), u(2_999_100))
     );
+    assert_eq!(q.flips, vec![jit]);
     assert_eq!(
-        flips_of(&q.list, &jit),
+        flips_of(&q.list, &q.flips).unwrap(),
         vec![Flip {
             strategy: strategy(),
             pair_id: 1,
             rest_pos: Pos(1),
-            probes: REST_PROBES,
+            probes: PROBES,
             entry: 3,
             version_tag: 0
         }]
@@ -164,14 +177,12 @@ fn a_pending_flip_is_an_order_of_a_flips_hop() {
 #[test]
 fn a_flips_hop_replays_the_flip_then_the_take() {
     let chain = filled_ask();
-    let mut view = Overlay::new(&chain.state);
-    let jit = place_pending(&mut view, MarketId(1), true, &BTreeSet::new()).unwrap();
-    let q = quote_of(&view, Fixed::BaseIn(u(3_000_000)), keys(&jit));
+    let q = quote_of(&chain, Fixed::BaseIn(u(3_000_000)));
     let amounts = Amounts {
         amount_in: u(3_000_000),
         amount_out: u(2_999_100),
     };
-    let flips = flips_of(&q.list, &jit);
+    let flips = flips_of(&q.list, &q.flips).unwrap();
     let (out, replayed) = route(&chain, &q, (flips.clone(), true), amounts).unwrap();
     assert_eq!((out.charged, out.received), (u(3_000_000), u(2_999_100)));
     // 4,000,000 less the 3,000,000 sold into it.
@@ -190,16 +201,12 @@ fn a_flips_hop_replays_the_flip_then_the_take() {
 #[test]
 fn the_router_rewrites_an_entry_only_for_the_hops_side() {
     let chain = filled_bid_and_busy_ask_position();
-    let mut view = Overlay::new(&chain.state);
-    let jit = place_pending(&mut view, MarketId(1), false, &BTreeSet::new()).unwrap();
-    // Position 2 busy, position 3 free: the ask rests in 3.
-    assert_eq!(
-        jit.iter().map(|j| (j.leg, j.is_bid)).collect::<Vec<_>>(),
-        vec![(at(3), false)]
-    );
     // A buy of 1,000,000 at P = 2: quote 2,000,000, fee 600, paid 2,000,600; its list's entry made to name position 9.
-    let mut q = quote_of(&view, Fixed::BaseOut(u(1_000_000)), keys(&jit));
-    let flips = flips_of(&q.list, &jit);
+    let mut q = quote_of(&chain, Fixed::BaseOut(u(1_000_000)));
+    // Position 2 busy, position 3 free: the ask rests in 3.
+    let legs: Vec<_> = q.flips.iter().map(|j| (j.leg, j.is_bid)).collect();
+    assert_eq!(legs, vec![(at(3), false)]);
+    let flips = flips_of(&q.list, &q.flips).unwrap();
     let Some(Segment::Pool(entries)) = q.list.segments.first_mut() else {
         panic!("a pool segment");
     };
@@ -213,17 +220,13 @@ fn the_router_rewrites_an_entry_only_for_the_hops_side() {
 
     // A sell of 500,000 into the bid leg in position 1, carrying the same flip: the ask it grows is not the hop's side,
     // so the entry keeps position 1, where the bid's 1,000,000 still rest. Quote 500,000, fee 150.
-    let plain = Overlay::new(&chain.state);
-    let q = quote_of(
-        &plain,
-        Fixed::BaseIn(u(500_000)),
-        BTreeSet::from([OrderKey::Pool(at(1))]),
-    );
+    let q = quote_of(&chain, Fixed::BaseIn(u(500_000)));
+    assert_eq!((q.flips.len(), q.outcome.fills.len()), (0, 1));
     let flip = Flip {
         strategy: strategy(),
         pair_id: 1,
         rest_pos: Pos(1),
-        probes: REST_PROBES,
+        probes: PROBES,
         entry: 3,
         version_tag: 0,
     };

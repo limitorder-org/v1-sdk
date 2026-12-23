@@ -337,19 +337,7 @@ const AT_THE_LIMIT: [(u64, u32, u32); 6] = [
 
 /// The fills accrued in order, the last one's mantissa `last`.
 fn accrue_all(last: u32) -> Result<(), TakeRefusal> {
-    let mut walk = Walk {
-        remaining: U256::MAX,
-        sum: U256::ZERO,
-        low: 0,
-        cap: U256::ZERO,
-        quote_mode: false,
-        buy: true,
-        amount: U256::MAX,
-        max_left: U256::ZERO,
-        fee_ppm: 0,
-        fok: false,
-        fills: Vec::new(),
-    };
+    let mut walk = Walk::new(true, 0, U256::MAX, 0, U256::ZERO);
     for (i, &(units, m, d)) in AT_THE_LIMIT.iter().enumerate() {
         let m = if i + 1 == AT_THE_LIMIT.len() { last } else { m };
         // P(t) = (100,000 + t mod 900,000) × 10^(t / 900,000 − 43): the tick of mantissa m at decade d.

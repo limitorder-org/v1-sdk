@@ -142,6 +142,7 @@ impl PendingTxs {
 
 /// Where a transaction stands (BACKEND_API 4.1).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Status {
     /// No receipt yet.
     Pending,

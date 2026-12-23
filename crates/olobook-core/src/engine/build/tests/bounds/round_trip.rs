@@ -73,7 +73,11 @@ fn orders() -> Vec<(Action, ConfirmedBounds)> {
         ),
         (
             sell_quantity(1_000_000, OrderType::LimitMaker, None),
-            take(BID + 1),
+            // It never takes, and is refused with a version (TRANSACTIONS 1).
+            ConfirmedBounds {
+                version: None,
+                ..take(BID + 1)
+            },
         ),
     ]
 }

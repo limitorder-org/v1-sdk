@@ -263,3 +263,53 @@ fn a_fill_a_day_old_is_outside_the_24h_rebate() {
         Some(U256::ZERO)
     );
 }
+
+/// Spec: ALGORITHMS 6 (a cell's two sums and the 24h rebate are held at 2^256 − 1: a fill of 7 × 10^40 at tick
+/// 66,599,999, P = 999,999 × 10^30, is a quote of 6,999,993 × 10^70 and a rebate of half its 300 ppm, 1,049,998,950 ×
+/// 10^64; two fills pass 256 bits in quote, 11,028 in rebate, one cell's and so the day's; what fits is exact)
+#[test]
+fn the_24h_sums_are_held() {
+    let e = |n: u64, exp: u32| u(n) * U256::from(10u8).pow(U256::from(exp));
+    let mut chain = listed();
+    place(&mut chain, bob(), P2, false, 2_000_000, 2);
+    take(&mut chain, alice(), true, 2, 100_000, 200_000, 60);
+    wait(&mut chain, 1_000);
+    chain.ok(&[]);
+    let small = fills(&chain).remove(0);
+    let now = chain.state.book().cursor().time;
+    let large = FillRow {
+        tick: Tick(66_599_999),
+        units: 700_000_000,
+        q: 32,
+        block_time: now,
+        ..small.clone()
+    };
+    assert_eq!(fill_quote(&large), Ok(e(6_999_993, 70)));
+    let part = e(1_049_998_950, 64);
+    let scope = Scope {
+        owner: bob(),
+        markets: BTreeSet::from([MarketId(1)]),
+    };
+    let complete = Coverage {
+        history_from_block: 100,
+        history_from_time: 0,
+        start_block: 100,
+    };
+    // The small fill, 1,000 seconds before, is in the cell before: 30.
+    for (count, rebate, day) in [
+        (2, part + part, part + part + u(30)),
+        (11_028, U256::MAX, U256::MAX),
+    ] {
+        let mut rows = vec![large.clone(); count];
+        rows.push(small.clone());
+        let cells = cells_15m(&chain.state, &scope, &rows, &complete)
+            .unwrap()
+            .unwrap();
+        assert_eq!((cells[95].rebate, cells[95].volume), (rebate, U256::MAX));
+        assert_eq!((cells[94].rebate, cells[94].volume), (u(30), u(200_000)));
+        assert_eq!(
+            rebate_24h(&chain.state, &scope, &rows, &complete),
+            Ok(Some(day))
+        );
+    }
+}

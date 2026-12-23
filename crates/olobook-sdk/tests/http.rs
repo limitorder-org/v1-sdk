@@ -20,7 +20,7 @@ use axum::http::{StatusCode, header};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use listeners::{full_backlog, unanswering};
-use olobook_sdk::backend::types::DepthQuery;
+use olobook_sdk::backend::types::{DepthQuery, MarketPage};
 use olobook_sdk::backend::{BackendSource, Timeouts};
 use olobook_sdk::core::protocol::ids::MarketId;
 use olobook_sdk::core::protocol::intent::{Action, ApprovalMode, ConfirmedBounds, Funding, Intent};
@@ -52,7 +52,7 @@ async fn server(agents: Arc<Mutex<Vec<Option<String>>>>) -> url::Url {
             "/v1/1/exchangeInfo",
             get(|| async {
                 let view = json!({ "generation": 1, "block": 1, "hash": format!("0x{:064x}", 1), "time": 0 });
-                axum::Json(json!({ "view": view, "markets": [] }))
+                axum::Json(json!({ "view": view, "listing": null, "markets": [] }))
             }),
         )
         .route("/rpc", post(|| async { axum::Json(json!({ "jsonrpc": "2.0", "id": 1, "result": "0x1" })) }))
@@ -92,12 +92,20 @@ async fn server(agents: Arc<Mutex<Vec<Option<String>>>>) -> url::Url {
 async fn a_backend_client_names_its_user_agent() {
     let agents = Arc::new(Mutex::new(Vec::new()));
     let api = BackendSource::new(server(Arc::clone(&agents)).await, "1").unwrap();
-    api.exchange_info(false, None).await.unwrap();
+    api.exchange_info(false, MarketPage::default(), None)
+        .await
+        .unwrap();
     let named = api.with_user_agent("integrator/1.0").unwrap();
-    named.exchange_info(false, None).await.unwrap();
+    named
+        .exchange_info(false, MarketPage::default(), None)
+        .await
+        .unwrap();
     // Its limits set afterwards keep the agent.
     let limited = named.with_timeouts(Timeouts::default()).unwrap();
-    limited.exchange_info(false, None).await.unwrap();
+    limited
+        .exchange_info(false, MarketPage::default(), None)
+        .await
+        .unwrap();
     let seen = agents.lock().unwrap().clone();
     let integrator = Some("integrator/1.0".to_owned());
     assert_eq!(
@@ -243,7 +251,9 @@ fn deposit() -> Intent {
         release: None,
         approval: ApprovalMode::Exact,
         native_in: false,
-        unwrap_out: false,
+        native_out: false,
+        recipient: None,
+        max_flips: None,
     }
 }
 
@@ -260,9 +270,9 @@ async fn an_unanswered_backend_request_fails_as_a_timeout_within_its_limit() {
         })
         .unwrap();
     let request = TimedOut::Request;
-    let got = timed(api.exchange_info(false, None)).await;
+    let got = timed(api.exchange_info(false, MarketPage::default(), None)).await;
     assert!(timed_out(&got, request, LIMIT), "{got:?}");
-    let got = timed(api.build(&deposit(), &ConfirmedBounds::default())).await;
+    let got = timed(api.build(&deposit(), &ConfirmedBounds::default(), None)).await;
     assert!(timed_out(&got, request, LIMIT), "{got:?}");
     let named = api.with_user_agent("integrator/1.0").unwrap();
     assert_eq!(named.timeouts(), api.timeouts());
@@ -282,7 +292,7 @@ async fn a_backend_connect_not_taken_fails_as_a_timeout_within_its_limit() {
             request: LONG,
         })
         .unwrap();
-    let got = timed(api.exchange_info(false, None)).await;
+    let got = timed(api.exchange_info(false, MarketPage::default(), None)).await;
     assert!(timed_out(&got, TimedOut::Connect, LIMIT), "{got:?}");
 }
 
@@ -371,7 +381,7 @@ async fn a_backend_answer_is_read_by_its_status_first() {
         other => panic!("{other:?}"),
     }
     let address = alloy_primitives::Address::ZERO;
-    match api.account(address, None).await {
+    match api.account(address, &[], None).await {
         Err(BackendError::Api {
             status,
             code,

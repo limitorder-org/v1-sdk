@@ -2,7 +2,7 @@
 
 use alloy_primitives::{B256, I256, U256};
 use olobook_core::protocol::ids::{MarketId, Pos, Slot, Tick, VersionNo};
-use olobook_core::protocol::intent::Side;
+use olobook_core::protocol::intent::{OrderRef, Side};
 use serde_json::{Value, json};
 
 use super::super::*;
@@ -22,8 +22,8 @@ fn unclaimed() -> Value {
     json!({
         "kind": "unclaimed", "block": 589, "logIndex": 3, "subIndex": 1, "time": 1_699_000_000_000_u64,
         "tx": format!("0x{:064x}", 9), "marketId": 4, "version": 2,
-        "order": { "kind": "pool", "pos": 5, "slot": null, "index": null }, "side": "BUY", "tick": 4_200,
-        "price": null, "filled": "100", "orders": 1, "rebate": "1", "call": null,
+        "order": { "kind": "pool", "version": 2, "pos": 5, "slot": null, "index": null }, "side": "BUY",
+        "tick": 4_200, "price": null, "filled": "100", "orders": 1, "rebate": "1", "call": null,
         "savedVsTaking": saved("-12", "-9"),
     })
 }
@@ -33,8 +33,8 @@ fn batch_settle() -> Value {
     json!({
         "kind": "batch_settle", "block": 588, "logIndex": 2, "subIndex": 0, "time": 1_698_999_990_000_u64,
         "tx": format!("0x{:064x}", 8), "marketId": 4, "version": 2,
-        "order": { "kind": "batch", "pos": null, "slot": 7, "index": null }, "side": null, "tick": null,
-        "price": null, "filled": "300", "orders": 2, "rebate": "4", "call": { "block": 588, "logIndex": 2 },
+        "order": { "kind": "slot", "version": 2, "pos": null, "slot": 7, "index": null }, "side": null,
+        "tick": null, "price": null, "filled": "300", "orders": 2, "rebate": "4", "call": { "block": 588, "logIndex": 2 },
         "savedVsTaking": null,
     })
 }
@@ -123,8 +123,9 @@ fn rebates_read_their_24_hours_and_lifetime() {
 
 /// Spec: BACKEND_API 5.4 (`unclaimed`, the whole group on the first page, `unclaimedComplete`, `rows`, one page of the
 /// settled rows, `next`; a row `{ kind, block, logIndex, subIndex, time, tx, marketId, version, order, side, tick,
-/// price, filled, orders, rebate, call, savedVsTaking }`, a batch settle's `order` its slot alone, its `side`, `tick`
-/// and `price` null and `call` `{ block, logIndex }`), 1.2 (times in unix milliseconds, `BUY` and `SELL`)
+/// price, filled, orders, rebate, call, savedVsTaking }`, a batch settle's `order` its slot (`kind` `slot`), its
+/// `side`, `tick` and `price` null and `call` `{ block, logIndex }`), 1.2 (times in unix milliseconds, `BUY` and
+/// `SELL`)
 #[test]
 fn rebates_read_their_unclaimed_and_settled_rows() {
     let read = Rebates::read(&first_page()).unwrap();
@@ -139,8 +140,9 @@ fn rebates_read_their_unclaimed_and_settled_rows() {
             tx: B256::with_last_byte(9),
             market_id: MarketId(4),
             version: VersionNo(2),
-            order: FilledOrder {
+            order: OrderName {
                 kind: OrderKind::Pool,
+                version: VersionNo(2),
                 pos: Some(Pos(5)),
                 slot: None,
                 index: None,
@@ -169,8 +171,14 @@ fn rebates_read_their_unclaimed_and_settled_rows() {
         log_index: 2,
     };
     assert_eq!(
-        (settle.kind.clone(), settle.order.slot, settle.order.index),
-        (RebateKind::BatchSettle, Some(Slot(7)), None)
+        (settle.kind.clone(), settle.order.order()),
+        (
+            RebateKind::BatchSettle,
+            Some(OrderRef::Slot {
+                version: VersionNo(2),
+                slot: Slot(7)
+            })
+        )
     );
     assert_eq!(
         (settle.side, settle.tick, settle.price.as_deref()),
@@ -233,8 +241,8 @@ fn a_later_page_of_uncovered_rebates_reads_its_nulls() {
     );
 }
 
-/// Spec: BACKEND_API 5.4 (every field always written, null only where the section says), 1.1 (`v1` only grows: a row's
-/// kind this version does not know is read as sent); IS API 1.2 (a signed amount: a decimal string, `-` first when
+/// Spec: BACKEND_API 5.4 (every field always written, null only where the section says), 1.1 (a client accepts a value
+/// it does not know: such a row's kind is read as sent); IS API 1.2 (a signed amount: a decimal string, `-` first when
 /// negative)
 #[test]
 fn rebates_refuse_a_missing_field_or_a_malformed_signed_amount() {

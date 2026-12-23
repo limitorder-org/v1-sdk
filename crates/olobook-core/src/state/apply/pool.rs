@@ -4,6 +4,7 @@
 
 use alloy_primitives::{Address, U256};
 
+use crate::protocol::amount::held_next;
 use crate::protocol::events::{Claimed, MakerLog};
 use crate::protocol::grid::quote_up;
 use crate::protocol::ids::{Ordinal, Tick};
@@ -287,7 +288,7 @@ pub(crate) fn cancel(
     };
     let refund =
         refund_of(record.open, record.tick, record.is_bid).map_err(|e| at.arithmetic(e))?;
-    record.add_refund(refund).map_err(|e| at.arithmetic(e))?;
+    record.add_refund(refund);
     let ended = CancelledRecord {
         maker: record.maker,
         is_bid: record.is_bid,
@@ -389,14 +390,11 @@ pub(crate) fn modify(
         };
         (refund, escrow)
     };
-    record.add_refund(refund).map_err(|e| at.arithmetic(e))?;
+    record.add_refund(refund);
     record.tick = new.tick;
     record.q = new.q;
     record.open = new.stored;
-    record.modifications = record
-        .modifications
-        .checked_add(1)
-        .ok_or(at.state("a record's modifications past 2^32 − 1"))?;
+    record.modifications = held_next(record.modifications);
     record.svt = None;
     record.status = pool_status(&record).ok_or(at.state("a modified record with nothing open"))?;
     // A new place in the queue when the order moves or grows (OLO_INDEXING 7, last paragraph).

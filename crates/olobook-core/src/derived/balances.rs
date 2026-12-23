@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::derived::error::DerivedError;
 use crate::derived::owed::{LiveOrder, live_order, owed};
 use crate::derived::window::now;
+use crate::protocol::amount::held_add;
 use crate::protocol::error::ArithmeticError;
 use crate::protocol::grid::quote_down;
 use crate::protocol::ids::{TokenId, VersionNo};
@@ -19,7 +20,7 @@ pub use crate::state::formulas::flip::{AMEND, CANCEL, CLAIM, FlipJit, PLACE, pai
 use crate::state::types::Market;
 use crate::state::{DeploymentState, OrderKey, PositionKey};
 
-/// An owner's figures in one token (ALGORITHMS.md 7.1, 7.2; API.md 6.1).
+/// An owner's figures in one token (ALGORITHMS.md 7.1, 7.2; API.md 6.1), each a sum held at `2^256 − 1`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Balance {
     /// The token.
@@ -88,7 +89,7 @@ pub fn balances(state: &DeploymentState, owner: Address) -> Result<Vec<Balance>,
         } else {
             (market.base_id, order.open)
         };
-        add_to(&mut locked, token, amount)?;
+        add_to(&mut locked, token, amount);
         // Claimable (7.1): what a claim would pay; a flip-pending record's goes to flip-pending instead (7.2, 7.3).
         if order.unclaimed.is_zero() {
             continue;
@@ -104,30 +105,20 @@ pub fn balances(state: &DeploymentState, owner: Address) -> Result<Vec<Balance>,
         } else {
             market.quote_id
         };
-        add_to(into, proceeds_token, paid.proceeds)?;
-        add_to(into, market.quote_id, paid.part)?;
+        add_to(into, proceeds_token, paid.proceeds);
+        add_to(into, market.quote_id, paid.part);
     }
     let mut out = Vec::new();
     for token in tokens {
         let mut book = Some(U256::ZERO);
         for account in &accounts {
             book = match (book, current_balance(state, *account, token)) {
-                (Some(sum), Some(balance)) => {
-                    Some(sum.checked_add(balance).ok_or(ArithmeticError {
-                        op: "a book balance",
-                    })?)
-                }
+                (Some(sum), Some(balance)) => Some(held_add(sum, balance)),
                 _ => None,
             };
         }
         let claim = claimable.get(&token).copied().unwrap_or_default();
-        let internal = book
-            .map(|b| {
-                b.checked_add(claim).ok_or(ArithmeticError {
-                    op: "an internal balance",
-                })
-            })
-            .transpose()?;
+        let internal = book.map(|b| held_add(b, claim));
         out.push(Balance {
             token,
             book,
@@ -140,16 +131,10 @@ pub fn balances(state: &DeploymentState, owner: Address) -> Result<Vec<Balance>,
     Ok(out)
 }
 
-fn add_to(
-    map: &mut BTreeMap<TokenId, U256>,
-    token: TokenId,
-    amount: U256,
-) -> Result<(), DerivedError> {
+/// Adds `amount` to the token's sum, held at `2^256 − 1`.
+fn add_to(map: &mut BTreeMap<TokenId, U256>, token: TokenId, amount: U256) {
     let sum = map.entry(token).or_default();
-    *sum = sum.checked_add(amount).ok_or(ArithmeticError {
-        op: "a per-token sum",
-    })?;
-    Ok(())
+    *sum = held_add(*sum, amount);
 }
 
 fn market_of<'a>(

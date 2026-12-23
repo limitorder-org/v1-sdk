@@ -1,26 +1,23 @@
 //! Checks 3 to 7 of TRANSACTIONS 5 on the main call, row by row of TRANSACTIONS 2's table (BACKEND_API 3.1): the entry
 //! the intent's row allows with the target's names (the clone's `Settlement` included, `Intent::clone_settlement`),
 //! every parameter decoded and held to the intent (the market word with the confirmed version's tag, the side, amounts,
-//! ticks, mode bits, FOK and maxLeft, settle flags of the funding), the recipient and the unwrap bit; then check 6, the
-//! bounds recomputed from the calldata by `enforce` (what the chain holds of the call, against every bound the user
-//! confirmed as the request reads it), and what the main pulls from the wallet, for the approvals (check 8). A ladder's
-//! modify is signed only for an intent that names its mask, the mask the calldata's, every index in it the intent's; a
-//! partial cancel only of the resting sub-orders the intent drops; no replace. A batch claim only of the intent's slot,
-//! an intent that names a sub-order's index for one refused (TRANSACTIONS 3, "A batch claim names its slot"). A router
-//! swap with a hard minOut on an output token the SDK's own list flags as taking a fee on transfer is not signed
-//! (TRANSACTIONS 2, "Output tokens that take a fee on transfer"; 5, check 6).
-//! A deposit and a withdrawal are checked by `account`.
+//! ticks, mode bits, FOK and maxLeft, settle flags of the funding), a router call's recipient, unwrap bit and flips by
+//! `router`; then check 6, the bounds recomputed from the calldata by `enforce` (what the chain holds of the call,
+//! against every bound the user confirmed as the request reads it), and what the main pulls from the wallet, for the
+//! approvals (check 8). A ladder's modify is signed only for an intent that names its mask, the mask the calldata's,
+//! every index in it the intent's; a partial cancel only of the resting sub-orders the intent drops; no replace. A
+//! batch claim only of the intent's slot, an intent that names a sub-order's index for one refused (TRANSACTIONS 3, "A
+//! batch claim names its slot"). A deposit and a withdrawal are checked by `account`.
 
 use alloy_primitives::{Address, U256};
 
-use super::{Facts, Refusal, UnsignedTx};
+use super::{Facts, Refusal, UnsignedTx, router};
 use crate::protocol::batch_word::BatchKind;
-use crate::protocol::calls::{BookCall, BrokerCall, Call, RouterCall, Swap};
-use crate::protocol::config_word::ConfigWord;
+use crate::protocol::calls::{BookCall, BrokerCall, Call};
 use crate::protocol::enforce::{self, Mismatch, Spend, Underived};
 use crate::protocol::ids::{Slot, Tick, VersionNo};
 use crate::protocol::intent::{
-    Action, Amount, ConfirmedBounds, Exact, Fixed, Funding, Illegal, Intent, LadderOrder, OrderRef,
+    Action, Amount, ConfirmedBounds, Fixed, Funding, Illegal, Intent, LadderOrder, OrderRef,
     Release, Row, Side,
 };
 use crate::protocol::market_op::MarketOp;
@@ -32,18 +29,18 @@ pub(crate) struct Checked {
     pub(crate) pays: Vec<(Address, U256)>,
 }
 
-fn param(field: &'static str) -> Refusal {
+pub(super) fn param(field: &'static str) -> Refusal {
     Refusal::Param {
         field,
         nested: None,
     }
 }
 
-fn unconfirmed(bound: &'static str) -> Refusal {
+pub(super) fn unconfirmed(bound: &'static str) -> Refusal {
     Refusal::Unconfirmed { bound }
 }
 
-fn expect(ok: bool, field: &'static str) -> Result<(), Refusal> {
+pub(super) fn expect(ok: bool, field: &'static str) -> Result<(), Refusal> {
     if ok { Ok(()) } else { Err(param(field)) }
 }
 
@@ -67,14 +64,14 @@ fn take_settle(intent: &Intent) -> u8 {
 }
 
 /// The market word: the market's K exactly (TRANSACTIONS 5: K must equal `configOf`'s).
-fn k_of(k: U256, facts: &Facts) -> Result<(), Refusal> {
+pub(super) fn k_of(k: U256, facts: &Facts) -> Result<(), Refusal> {
     expect(k == facts.market.k, "market word")
 }
 
 /// The tag of `version`: its version field, and the whole tag: the current one (`configOf`), or an older version's the
 /// SDK proved by its storage (`Facts::older`); an older tag nothing proved is refused (TRANSACTIONS 5), since its fee
 /// would feed the bounds and the need.
-fn tag_of(tag: Tag, version: VersionNo, facts: &Facts) -> Result<(), Refusal> {
+pub(super) fn tag_of(tag: Tag, version: VersionNo, facts: &Facts) -> Result<(), Refusal> {
     expect(tag.version == version, "version")?;
     if version == facts.market.current.version {
         return expect(tag == facts.market.current, "tag");
@@ -95,9 +92,12 @@ pub(crate) fn main(
     call: &Call,
 ) -> Result<Checked, Refusal> {
     let row = intent.row()?;
+    // A recipient, a flips limit, native ETH, a version or a release named for a request that does not read it is not
+    // signed, whatever the call.
+    let reads = enforce::reads(intent, bounds)?;
     let value = match (row, intent.action) {
-        (Row::RouterSwap { exact, fok }, Action::Order { side, amount, .. }) => {
-            swap(intent, bounds, facts, call, (exact, fok, side, amount))?
+        (Row::RouterSwap { fok, .. }, Action::Order { side, amount, .. }) => {
+            router::take(intent, bounds, facts, call, (fok, side, amount))?
         }
         (Row::BookTake { fok, .. }, Action::Order { side, amount, .. }) => {
             let op = op_of(intent, tx, call)?;
@@ -156,7 +156,7 @@ pub(crate) fn main(
         Underived::Form(form) => Refusal::Entry(form),
         Underived::Side => Refusal::Unverifiable("the order's side"),
     })?;
-    enforce::compare(&enforce::reads(intent)?, bounds, &held).map_err(|m| match m {
+    enforce::compare(&reads, bounds, &held).map_err(|m| match m {
         // The first the request lacks, in TRANSACTIONS 1's order.
         Mismatch::Missing(missing) => unconfirmed(missing.first().copied().unwrap_or("bounds")),
         Mismatch::Unenforceable(which) | Mismatch::Exceeded(which) => Refusal::Bound { which },
@@ -200,94 +200,14 @@ fn op_of<'c>(intent: &Intent, tx: &UnsignedTx, call: &'c Call) -> Result<&'c Mar
     }
 }
 
-type TakeShape = (Exact, bool, Side, Amount);
-
-/// Router `swap` (TRANSACTIONS 2's first row; 5, checks 3-7): its value, a native swap's amountIn.
-fn swap(
-    intent: &Intent,
-    bounds: &ConfirmedBounds,
-    facts: &Facts,
-    call: &Call,
-    shape: TakeShape,
-) -> Result<U256, Refusal> {
-    let (_, fok, side, amount) = shape;
-    let s: &Swap = match call {
-        Call::Router(RouterCall::Swap(s)) => s,
-        Call::Router(RouterCall::SwapWithPermit(..) | RouterCall::SwapRouteWithPermit { .. }) => {
-            return Err(Refusal::PermitEntry);
-        }
-        Call::Router(RouterCall::SwapRoute { .. }) => return Err(Refusal::Entry("swapRoute")),
-        Call::Book(_) | Call::Broker(_) | Call::Approve { .. } => {
-            return Err(Refusal::Entry("not a router swap"));
-        }
-    };
-    let fixed = Fixed::of(side, amount);
-    let buy = side == Side::Buy;
-    let c = ConfigWord::decode(s.c);
-    let version = bounds.version.ok_or(unconfirmed("version"))?;
-    k_of(c.key(), facts)?;
-    tag_of(Tag::of_config(s.c), version, facts)?;
-    take_word(&s.take, fixed, fok, 0)?;
-    expect(s.take.router == 0 && s.take.tag.is_none(), "take word")?;
-    // BACKEND_API 3.5: on the router, an exact output's amountOut at least its target, a quote buy's amountIn at most
-    // its quote.
-    let (amount_in, amount_out) = (s.amounts.amount_in, s.amounts.amount_out);
-    let target_out = match fixed {
-        Fixed::BaseOut(x) | Fixed::QuoteOut(x) => x,
-        Fixed::BaseIn(_) | Fixed::QuoteIn(_) => U256::ZERO,
-    };
-    let quote_in_ok = !matches!(fixed, Fixed::QuoteIn(q) if amount_in > q);
-    if amount_out < target_out || !quote_in_ok {
-        return Err(Refusal::Bound { which: "amounts" });
-    }
-    dest(intent, facts, s)?;
-    // TRANSACTIONS 2: a hard minOut on an output token the SDK's own list flags is enforced only nominally.
-    let output = if buy {
-        facts.market.base
-    } else {
-        facts.market.quote
-    };
-    if bounds
-        .min_out
-        .is_some_and(|m| enforce::fee_on_transfer_refuses(output, m, &facts.fee_on_transfer))
-    {
-        return Err(Refusal::Bound { which: "minOut" });
-    }
-    let native_in = intent.native_in;
-    let input = if buy {
-        facts.market.quote
-    } else {
-        facts.market.base
-    };
-    if native_in && Some(input) != facts.weth {
-        return Err(Refusal::Unverifiable("native input"));
-    }
-    Ok(if native_in { amount_in } else { U256::ZERO })
-}
-
-/// Check 7 and the deadline's own check: the recipient the user (or 0), the unwrap bit as asked (on WETH out), a
-/// deadline in the future; check 6 holds it to the user's.
-fn dest(intent: &Intent, facts: &Facts, s: &Swap) -> Result<(), Refusal> {
-    if s.dest.recipient != Address::ZERO && s.dest.recipient != intent.from {
-        return Err(Refusal::Recipient);
-    }
-    let output = if s.take.buy_base {
-        facts.market.base
-    } else {
-        facts.market.quote
-    };
-    if s.dest.unwrap != intent.unwrap_out || (s.dest.unwrap && Some(output) != facts.weth) {
-        return Err(Refusal::Unwrap);
-    }
-    if s.dest.deadline <= facts.now {
-        return Err(Refusal::Bound { which: "deadline" });
-    }
-    Ok(())
-}
-
 /// A take word's side, mode (QUOTE iff the amount is quote, FOK iff fill or kill, the settle bits `settle`), its
 /// amount above 0 (BACKEND_API 3.2: the router reads 0 as all of amountIn) and, without FOK, no maxLeft.
-fn take_word(p: &TakeParams, fixed: Fixed, fok: bool, settle: u8) -> Result<(), Refusal> {
+pub(super) fn take_word(
+    p: &TakeParams,
+    fixed: Fixed,
+    fok: bool,
+    settle: u8,
+) -> Result<(), Refusal> {
     let buy = matches!(fixed, Fixed::BaseOut(_) | Fixed::QuoteIn(_));
     let quote = matches!(fixed, Fixed::QuoteIn(_) | Fixed::QuoteOut(_));
     expect(p.buy_base == buy, "side")?;
@@ -427,7 +347,9 @@ fn amend(
             )
         }
         // A slot is a claim's (TRANSACTIONS 3, "A batch claim names its slot").
-        OrderRef::Slot { .. } => Err(Refusal::Illegal(Illegal { parameter: "kind" })),
+        OrderRef::Slot { .. } => Err(Refusal::Illegal(Illegal {
+            parameter: "order.kind",
+        })),
     }
 }
 
@@ -483,12 +405,12 @@ fn settle(
             expect(p.pos == pos && p.flags == flags, "order")
         }
         // A batch claim pays the slot's every filled sub-order: it names the slot (TRANSACTIONS 3).
-        (OrderRef::Batch { .. }, _) if claim => {
-            Err(Refusal::Illegal(Illegal { parameter: "index" }))
-        }
-        (OrderRef::Slot { .. }, _) if !claim => {
-            Err(Refusal::Illegal(Illegal { parameter: "kind" }))
-        }
+        (OrderRef::Batch { .. }, _) if claim => Err(Refusal::Illegal(Illegal {
+            parameter: "order.kind",
+        })),
+        (OrderRef::Slot { .. }, _) if !claim => Err(Refusal::Illegal(Illegal {
+            parameter: "order.kind",
+        })),
         (
             OrderRef::Batch {
                 version,

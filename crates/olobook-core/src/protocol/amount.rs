@@ -1,6 +1,6 @@
 //! Exact integer arithmetic on amounts (EVENTS.md 1.1: exact integers, rounding only where a function says so;
 //! OLO_INDEXING 1.2). Every operation is checked (CONTRIBUTING.md R18): one that would leave 256 bits is an error,
-//! never a wrap or a panic.
+//! never a wrap or a panic, but for the sums and counts EVENTS.md 1.5 holds at their bound ([`held_add`], `held_next`).
 
 use alloy_primitives::{U256, U512};
 
@@ -33,6 +33,23 @@ pub fn div_rem(a: U256, b: U256) -> Result<(U256, U256), ArithmeticError> {
             op: "division by zero",
         }),
     }
+}
+
+/// `a + b` of amounts only the indexing service computes, held at `2^256 − 1` past it (EVENTS.md 1.5): the sum of any
+/// number of them does not depend on their order. An amount the book holds too is added with a check instead.
+pub fn held_add(a: U256, b: U256) -> U256 {
+    // Saturating is the rule itself, not a stand-in for a check.
+    a.saturating_add(b)
+}
+
+/// The most a count only the indexing service keeps comes to, `2^31 − 1` (EVENTS.md 1.5): what its database column
+/// holds.
+pub(crate) const MAX_COUNT: u32 = (1 << 31) - 1;
+
+/// One more than `count`, a count only the indexing service keeps, held at `2^31 − 1` (EVENTS.md 1.5).
+pub(crate) fn held_next(count: u32) -> u32 {
+    // Saturating is the rule itself, not a stand-in for a check.
+    count.saturating_add(1).min(MAX_COUNT)
 }
 
 /// `a` as a 512-bit integer, for products of amounts and prices that can pass 256 bits (STATE.md 1).

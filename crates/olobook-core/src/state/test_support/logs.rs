@@ -191,15 +191,14 @@ pub(crate) struct TakeEv {
 
 impl TakeEv {
     pub(crate) fn ev(&self) -> Ev {
+        self.of([self.base, self.quote, self.fee].map(U256::from))
+    }
+
+    /// The same take of a base, a quote and a fee past 64 bits.
+    pub(crate) fn of(&self, [base, quote, fee]: [U256; 3]) -> Ev {
         let packed = U256::from(u8::from(self.buy)) | (U256::from(self.count) << 8);
-        let head = [
-            packed,
-            U256::from(self.base),
-            U256::from(self.quote),
-            U256::from(self.fee),
-        ];
         let topics = vec![t::TAKE, topic(self.key), address_topic(self.taker)];
-        (topics, with_bytes(&head, &self.fills))
+        (topics, with_bytes(&[packed, base, quote, fee], &self.fills))
     }
 }
 

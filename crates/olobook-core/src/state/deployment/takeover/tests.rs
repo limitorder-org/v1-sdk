@@ -48,8 +48,8 @@ fn config() -> DeploymentConfig {
     }
 }
 
-/// Blocks 100 to 103: settings and market 1 (300 ppm, a 5,000 bps share, minQuote 1), a clone, two pool orders and a
-/// batch post of two asks.
+/// Blocks 100 to 103: settings and market 1 (300 ppm, a 5,000 bps share, minQuote 1), a clone, two pool orders, four
+/// warmed positions and a batch post of two asks.
 fn first_blocks() -> Chain {
     let mut chain = Chain::with(config());
     let market = Config {
@@ -77,7 +77,10 @@ fn first_blocks() -> Chain {
         .unwrap();
     chain.ok(&[
         vec![placed(alice(), Word::new(P2, false, 1_000_000, 2).word())],
-        vec![placed(bob(), Word::new(P1, true, 1_000_000, 3).word())],
+        vec![
+            placed(bob(), Word::new(P1, true, 1_000_000, 3).word()),
+            pool_warmed(market_key(1, 1), 100, 4),
+        ],
     ]);
     let word = main_word(&[
         (0, P15, 0, 1_000_000, false),
@@ -94,7 +97,8 @@ fn first_blocks() -> Chain {
 }
 
 /// Blocks 104 to 106, two hours after 103: a take of the pool ask (400,000 at P = 2: quote 800,000, fee 240), a
-/// deposit through the clone (its Ops, then the Transfer: EVENTS.md 7.4), and one more bid.
+/// deposit through the clone (its Ops, then the Transfer: EVENTS.md 7.4), and one more bid; positions warmed in the first
+/// and the last.
 fn later_blocks(chain: &mut Chain) {
     chain.waited += 7_200;
     let take = TakeEv {
@@ -107,7 +111,7 @@ fn later_blocks(chain: &mut Chain) {
         fee: 240,
         fills: pool_fills(&[(2, 0, 400_000)]),
     };
-    chain.ok(&[vec![take.ev()]]);
+    chain.ok(&[vec![take.ev(), pool_warmed(market_key(1, 1), 200, 5)]]);
     let deposit_op = [
         &[0u8, 5][..],
         &2u32.to_be_bytes(),
@@ -120,7 +124,10 @@ fn later_blocks(chain: &mut Chain) {
             by(quote_token(), transfer(owner(), book(), 5_000_000)),
         ]])
         .unwrap();
-    chain.ok(&[vec![placed(bob(), Word::new(P1, true, 1_000, 4).word())]]);
+    chain.ok(&[vec![
+        placed(bob(), Word::new(P1, true, 1_000, 4).word()),
+        pool_warmed(market_key(1, 1), 300, 6),
+    ]]);
 }
 
 /// The writer at block 106 with every account read and its blocks up to `finalized` final, and a follower that
@@ -219,12 +226,13 @@ fn an_adopted_follower_is_the_full_load_whatever_is_final() {
         let mut adopted = follower.state;
         let mut full = full_load(&writer);
         assert_same(&adopted, &full);
+        assert_eq!((adopted.lists_held(), full.lists_held()), (0, 0));
         assert_eq!(
             adopted.accounts().collect::<Vec<_>>(),
             full.accounts().collect::<Vec<_>>()
         );
         for (block, record) in &records {
-            assert_eq!(adopted.undo_record(*block).as_ref(), Some(record));
+            assert_eq!(adopted.undo_record(*block).as_ref(), Ok(record));
             assert_eq!(adopted.undo_record(*block), full.undo_record(*block));
         }
         // Both roll back to the finalized block alike (below the follower's snapshot when it is 99), and no further.
@@ -298,7 +306,8 @@ impl Refusals {
 }
 
 /// Spec: SYNC 7.3 (only a follower holding the database's state at the cursor is adopted); STATE 6.1 (the finalized
-/// block only moves forward, never past the cursor; the journal chains from it to the cursor)
+/// block only moves forward, never past the cursor; the journal chains from it to the cursor), 7 (step 6: a record's
+/// warm range list is a beginning of the next one's)
 #[test]
 fn an_adoption_refuses_a_finalized_block_that_moves_back_or_a_broken_journal() {
     let case = Refusals::new();
@@ -326,6 +335,21 @@ fn an_adoption_refuses_a_finalized_block_that_moves_back_or_a_broken_journal() {
     assert_eq!(
         error,
         AdoptError::Journal(RecordError::Order { block: 104 })
+    );
+    // Block 106's record has the two ranges warmed before it; without them its list is shorter than block 104's.
+    let mut records = case.records.clone();
+    let last = &mut records.last_mut().unwrap().1.memory;
+    let warmed = last.iter_mut().find(|entry| entry.kind == 6).unwrap();
+    assert!(warmed.previous.take().is_some());
+    let error = case.refused(
+        (102, hash_of(102)),
+        &case.rows.accounts,
+        &case.rows.hourly,
+        &records,
+    );
+    assert_eq!(
+        error,
+        AdoptError::Journal(RecordError::WarmRanges { block: HEAD })
     );
 }
 

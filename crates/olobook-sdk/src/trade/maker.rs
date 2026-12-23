@@ -35,12 +35,15 @@ impl<'a> Maker<'a> {
             release: None,
             approval: ApprovalMode::Exact,
             native_in: false,
-            unwrap_out: false,
+            native_out: false,
+            recipient: None,
+            max_flips: None,
         }
     }
 
     /// A resting order of `quantity` base wei: LIMIT GTC (it may take first, `takeThenRest`) or LIMIT_MAKER (it only
-    /// rests); its tick is the `limitTick` the user confirms.
+    /// rests); its tick is the `limitTick` the user confirms. A `version` among the bounds is a LIMIT GTC's alone, the
+    /// one it fills when it crosses; a LIMIT_MAKER never takes and is refused with one (TRANSACTIONS 1).
     pub fn order(
         &self,
         from: Address,

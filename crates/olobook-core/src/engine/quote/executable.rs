@@ -4,21 +4,23 @@
 //! maxLeft the larger of what it leaves and the list's largest stop bound; exact out quote sends A_w, the largest
 //! budget up to the target plus the stop bound that fills as A' does, raised to the target plus s_min where that still
 //! receives the target and costs little, with maxLeft the budget less the target. Every search walks the list as the
-//! book does (`walk`); the conventions the document leaves open (the stop bounds, a tick's worth, the searches)
+//! book does (`walk::Listed`); the conventions the document leaves open (the stop bounds, a tick's worth, the searches)
 //! are the reference implementation's.
 
 use alloy_primitives::U256;
 use num_bigint::BigUint;
+use std::collections::BTreeMap;
 
+use super::dust::Dust;
 use crate::engine::error::{EngineError, TakeRefusal};
 use crate::engine::num;
-use crate::engine::overlay::Overlay;
-use crate::engine::walk::{SimFill, TakeOutcome, capacity, take, walked_base};
+use crate::engine::walk::{Listed, SimFill, Tail, TakeOutcome};
+use crate::protocol::amount::widen;
 use crate::protocol::grid::MAX_TICK;
 use crate::protocol::ids::Tick;
-pub use crate::protocol::intent::Fixed;
-use crate::protocol::params::{Tag, TakeParams, mode};
-use crate::protocol::take_list::TakeList;
+use crate::protocol::intent::Fixed;
+use crate::protocol::params::mode;
+use crate::state::OrderKey;
 
 /// The largest take amount, 2^112 − 1.
 pub(crate) const MAX_AMOUNT: U256 = U256::from_limbs([u64::MAX, (1 << 48) - 1, 0, 0]);
@@ -28,65 +30,39 @@ const PPM: u64 = 1_000_000;
 
 /// A request on a list as the take sends it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Executable {
+pub(crate) struct Executable {
     /// The amount A.
-    pub amount: U256,
+    pub(crate) amount: U256,
     /// FOK's tolerance (past 2^77 − 1 only when even the quoted book's left does not fit).
-    pub max_left: U256,
+    pub(crate) max_left: U256,
     /// The rounding the user accepts (BACKEND_API 3.2's last column): extra base, unspent quote, unsold base or extra
     /// quote.
-    pub residual: U256,
-    /// Whether the list meets the request (an exact output its target; an exact input all of it or all but dust).
-    pub complete: bool,
+    pub(crate) residual: U256,
+    /// Whether the list meets the request (an exact output its target; an exact input all of it, or all but dust as
+    /// `dust.rs` has it).
+    pub(crate) complete: bool,
     /// The take of A with FOK at maxLeft on the view.
-    pub take: Result<TakeOutcome, TakeRefusal>,
+    pub(crate) take: Result<TakeOutcome, TakeRefusal>,
 }
 
-/// A list's market word, version tag, side and fee: what every walk of it shares.
+/// A take's list: the orders it is to fill, and all it names, the backups too. The amount is worked out on the first,
+/// so that no backup fills on the view for want of a unit; what the take then does is the walk of them all.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct On<'v, 'a> {
-    pub(crate) view: &'v Overlay<'a>,
-    pub(crate) k: U256,
-    pub(crate) tag: Tag,
-    pub(crate) buy: bool,
+pub(super) struct On<'l> {
+    pub(super) fills: &'l Listed,
+    pub(super) all: &'l Listed,
+    /// What tells whether what it leaves is dust, by the average of the orders picked: an absorber takes up what is
+    /// dust by it.
+    pub(super) dust: &'l Dust<'l>,
 }
 
-impl On<'_, '_> {
-    /// The list walked at `amount`, base or quote mode, no FOK, on a copy of the view.
-    pub(crate) fn walk(
-        &self,
-        list: &TakeList,
-        amount: U256,
-        quote: bool,
-    ) -> Result<TakeOutcome, TakeRefusal> {
-        self.send(
-            list,
-            amount,
-            if quote { mode::QUOTE } else { 0 },
-            U256::ZERO,
-        )
-    }
+fn mode_of(quote: bool) -> u8 {
+    if quote { mode::QUOTE } else { 0 }
+}
 
-    fn send(
-        &self,
-        list: &TakeList,
-        amount: U256,
-        mode_byte: u8,
-        max_left: U256,
-    ) -> Result<TakeOutcome, TakeRefusal> {
-        let p = TakeParams {
-            buy_base: self.buy,
-            amount,
-            mode: mode_byte,
-            max_left,
-            router: 0,
-            tag: self.tag,
-        };
-        take(&mut self.view.clone(), self.k, &p, list)
-    }
-
+impl On<'_> {
     fn fee_ppm(&self) -> u32 {
-        self.tag.fee_ppm
+        self.fills.fee_ppm()
     }
 
     /// A unit's stop bound in quote mode (OLO_INDEXING 3): with c = 10^q × P(t), a buy's `ceil(c × (1 + f))`, a sell's
@@ -105,29 +81,25 @@ impl On<'_, '_> {
         Ok(num::to_u256(&stop)?)
     }
 
-    /// The largest unit stop bound of fills.
-    fn quote_stop(&self, fills: &[SimFill], buy: bool) -> Result<U256, EngineError> {
-        fills.iter().try_fold(U256::ZERO, |b, f| {
-            Ok(b.max(self.unit_stop(f.q, f.tick, buy)?))
+    /// The largest unit stop bound of the orders listed.
+    fn quote_stop(&self, buy: bool) -> Result<U256, EngineError> {
+        self.all.orders().iter().try_fold(U256::ZERO, |most, o| {
+            Ok(most.max(self.unit_stop(o.order.q, o.order.tick, buy)?))
         })
     }
 
-    /// The smallest sell stop bound of the listed orders (`all`, each filled whole) that `fills` leave units of.
-    fn kept_stop(&self, all: &[SimFill], fills: &[SimFill]) -> Result<Option<U256>, EngineError> {
-        let mut best: Option<U256> = None;
-        for listed in all {
-            let taken = fills
-                .iter()
-                .filter(|f| f.order == listed.order)
-                .fold(0u64, |n, f| n.saturating_add(u64::from(f.units)));
-            // At most a few fills of u32 units each: the sum stays far below u64::MAX.
-            if taken >= u64::from(listed.units) {
+    /// The smallest sell stop bound of the listed orders that `fills` leave units of.
+    fn kept_stop(&self, fills: &[SimFill]) -> Result<Option<U256>, EngineError> {
+        let taken: BTreeMap<OrderKey, u32> = fills.iter().map(|f| (f.order, f.units)).collect();
+        let mut least: Option<U256> = None;
+        for listed in self.all.orders() {
+            if taken.get(&listed.key) == Some(&listed.order.open) {
                 continue;
             }
-            let stop = self.unit_stop(listed.q, listed.tick, false)?;
-            best = Some(best.map_or(stop, |b| b.min(stop)));
+            let stop = self.unit_stop(listed.order.q, listed.order.tick, false)?;
+            least = Some(least.map_or(stop, |s| s.min(stop)));
         }
-        Ok(best)
+        Ok(least)
     }
 
     /// What a one-tick better price adds to fills' exact quote, × 10^43.
@@ -141,25 +113,6 @@ impl On<'_, '_> {
             worth = num::add(&worth, &num::mul(&amount, &step)?)?;
         }
         Ok(worth)
-    }
-
-    /// The base a base-mode walk of `amount` fills, a revert at its end aside.
-    fn base_filled(&self, list: &TakeList, amount: U256) -> Result<U256, TakeRefusal> {
-        let p = TakeParams {
-            buy_base: self.buy,
-            amount,
-            mode: 0,
-            max_left: U256::ZERO,
-            router: 0,
-            tag: self.tag,
-        };
-        walked_base(self.view, self.k, &p, list)
-    }
-
-    /// What a quote-mode sell of budget `a` receives (0 when it reverts).
-    fn received(&self, list: &TakeList, a: U256) -> U256 {
-        self.walk(list, a, true)
-            .map_or(U256::ZERO, |t| t.quote_amount)
     }
 }
 
@@ -177,7 +130,8 @@ fn smallest(lo: U256, hi: U256, pred: impl Fn(U256) -> bool) -> U256 {
     b
 }
 
-/// The smallest a ≥ x with `pred(a)`, searched by doubling steps up to MAX_AMOUNT; `None` when `pred(MAX_AMOUNT)` fails.
+/// The smallest a ≥ x with `pred(a)`, searched by doubling steps up to MAX_AMOUNT; `None` when `pred(MAX_AMOUNT)`
+/// fails.
 fn search_up(x: U256, pred: impl Fn(U256) -> bool) -> Option<U256> {
     if !pred(MAX_AMOUNT) {
         return None;
@@ -201,11 +155,10 @@ fn left_of(amount: U256, quote: bool, t: &TakeOutcome) -> U256 {
     amount.saturating_sub(done)
 }
 
-impl On<'_, '_> {
+impl On<'_> {
     /// The take sent: `amount` with FOK at `tolerance`, tightened to 2^77 − 1 while the quoted book's left fits.
     fn sent(
         &self,
-        list: &TakeList,
         amount: U256,
         tolerance: U256,
         quote: bool,
@@ -213,98 +166,90 @@ impl On<'_, '_> {
         let mut max_left = tolerance;
         if max_left > MAX_LEFT {
             let left = self
-                .walk(list, amount, quote)
+                .all
+                .take(amount, mode_of(quote), U256::ZERO)
                 .map(|t| left_of(amount, quote, &t));
             if left.is_ok_and(|l| l <= MAX_LEFT) {
                 max_left = MAX_LEFT;
             }
         }
-        let mode_byte = mode::FOK | if quote { mode::QUOTE } else { 0 };
-        (max_left, self.send(list, amount, mode_byte, max_left))
+        let mode_byte = mode::FOK | mode_of(quote);
+        (max_left, self.all.take(amount, mode_byte, max_left))
     }
 
-    /// Whether a walk of `a` over `beyond` (the list and the book's next order) fills `base` and no more.
-    fn stops_beyond(&self, beyond: Option<&TakeList>, a: U256, quote: bool, base: U256) -> bool {
-        beyond.is_some_and(|b| self.walk(b, a, quote).is_ok_and(|t| t.base == base))
-    }
-
-    /// The request on `list`, `None` when nothing executes. `widen` false sends A' itself for an exact quote output.
+    /// The request on the list, `None` when nothing executes. `widen` false sends A' itself for an exact quote output.
     pub(crate) fn executable(
         &self,
-        list: &TakeList,
         fixed: Fixed,
         widen: bool,
-        beyond: Option<&TakeList>,
     ) -> Result<Option<Executable>, EngineError> {
-        let (cap, all) = capacity(self.view, self.k, self.tag, self.buy, list)?;
+        let cap = self.fills.capacity()?;
         if cap.is_zero() {
             return Ok(None);
         }
         match fixed {
-            Fixed::BaseIn(a) => {
-                // The walk's base, a revert at its end aside (the take sent then reverts).
-                let e = self.base_filled(list, a)?;
-                if e.is_zero() {
-                    return Ok(None);
-                }
-                let complete = e == a || e < cap || self.stops_beyond(beyond, a, false, e);
-                let (max_left, take) = self.sent(list, e, U256::ZERO, false);
-                Ok(Some(Executable {
-                    amount: e,
-                    max_left,
-                    // e ≤ a: the walk fills at most its amount.
-                    residual: a.saturating_sub(e),
-                    complete,
-                    take,
-                }))
-            }
-            Fixed::BaseOut(b) => Ok(Some(self.base_out(list, b, cap))),
-            Fixed::QuoteIn(a) => self.quote_in(list, a, cap, &all, beyond),
-            Fixed::QuoteOut(x) => self.quote_out(list, x, &all, widen),
+            Fixed::BaseIn(a) => self.base_in(a),
+            Fixed::BaseOut(b) => Ok(Some(self.base_out(b, cap)?)),
+            Fixed::QuoteIn(a) => self.quote_in(a),
+            Fixed::QuoteOut(x) => self.quote_out(x, widen),
         }
     }
 
-    fn base_out(&self, list: &TakeList, b: U256, cap: U256) -> Executable {
+    fn base_in(&self, a: U256) -> Result<Option<Executable>, EngineError> {
+        // The walk's base, a revert at its end aside (the take sent then reverts).
+        let end = self.fills.from(a, false)?.at(a)?;
+        let e = end.base()?;
+        if e.is_zero() {
+            return Ok(None);
+        }
+        let complete = e == a || self.dust.is(end.left()?)?;
+        let (max_left, take) = self.sent(e, U256::ZERO, false);
+        Ok(Some(Executable {
+            amount: e,
+            max_left,
+            // e ≤ a: the walk fills at most its amount.
+            residual: a.saturating_sub(e),
+            complete,
+            take,
+        }))
+    }
+
+    fn base_out(&self, b: U256, cap: U256) -> Result<Executable, EngineError> {
         if cap < b {
-            let (max_left, take) = self.sent(list, cap, U256::ZERO, false);
-            return Executable {
+            let (max_left, take) = self.sent(cap, U256::ZERO, false);
+            return Ok(Executable {
                 amount: cap,
                 max_left,
                 residual: U256::ZERO,
                 complete: false,
                 take,
-            };
+            });
         }
-        let filled = |a: U256| self.base_filled(list, a).is_ok_and(|e| e >= b);
+        let tail = self.fills.from(b, false)?;
+        let filled = |a: U256| tail.at(a).and_then(|end| end.base()).is_ok_and(|e| e >= b);
         let over = smallest(b, cap, filled);
         // over ≥ b: the subtraction does not saturate.
-        let (max_left, take) = self.sent(list, over, over.saturating_sub(b), false);
-        Executable {
+        let (max_left, take) = self.sent(over, over.saturating_sub(b), false);
+        Ok(Executable {
             amount: over,
             max_left,
             residual: over.saturating_sub(b),
             complete: true,
             take,
-        }
+        })
     }
 
-    fn quote_in(
-        &self,
-        list: &TakeList,
-        a: U256,
-        cap: U256,
-        all: &[SimFill],
-        beyond: Option<&TakeList>,
-    ) -> Result<Option<Executable>, EngineError> {
-        let t = match self.walk(list, a, true) {
-            Ok(t) if !t.base.is_zero() => t,
+    fn quote_in(&self, a: U256) -> Result<Option<Executable>, EngineError> {
+        let end = match self.all.from(a, true).and_then(|tail| tail.at(a)) {
+            Ok(end) if !end.base()?.is_zero() => end,
             Ok(_) | Err(_) => return Ok(None),
         };
-        let paid = t.quote_amount;
-        let complete = paid == a || t.base < cap || self.stops_beyond(beyond, a, true, t.base);
+        let (base, paid) = (end.base()?, end.quote_amount()?);
+        let complete = paid == a || self.dust.is(end.left()?)?;
         let fixed = self
-            .walk(list, paid, true)
-            .is_ok_and(|again| again.base == t.base && again.quote_amount == paid);
+            .all
+            .take(paid, mode::QUOTE, U256::ZERO)
+            .is_ok_and(|again| again.base == base && again.quote_amount == paid);
         // paid ≤ a (OLO_INDEXING 3, note 4): no subtraction here saturates.
         let amount = if (complete && a.saturating_sub(paid) <= MAX_LEFT) || !fixed {
             a
@@ -312,8 +257,7 @@ impl On<'_, '_> {
             paid
         };
         let left = amount.saturating_sub(paid);
-        let stop = self.quote_stop(all, true)?;
-        let (max_left, take) = self.sent(list, amount, left.max(stop), true);
+        let (max_left, take) = self.sent(amount, left.max(self.quote_stop(true)?), true);
         Ok(Some(Executable {
             amount,
             max_left,
@@ -324,24 +268,24 @@ impl On<'_, '_> {
         }))
     }
 
-    fn quote_out(
-        &self,
-        list: &TakeList,
-        x: U256,
-        all: &[SimFill],
-        widen: bool,
-    ) -> Result<Option<Executable>, EngineError> {
-        let receives = |a: U256| self.received(list, a) >= x;
-        let Some(over) = search_up(x, receives) else {
-            let whole = self.received(list, MAX_AMOUNT);
+    fn quote_out(&self, x: U256, widen: bool) -> Result<Option<Executable>, EngineError> {
+        let received = |tail: &Tail<'_>, a: U256| {
+            tail.at(a)
+                .and_then(|end| end.quote_amount())
+                .unwrap_or_default()
+        };
+        let tail = self.fills.from(x, true)?;
+        let Some(over) = search_up(x, |a| received(&tail, a) >= x) else {
+            let whole = received(&tail, MAX_AMOUNT);
             if whole.is_zero() {
                 return Ok(None);
             }
-            let Some(a) = search_up(whole, |a| self.received(list, a) >= whole) else {
+            let tail = self.fills.from(whole, true)?;
+            let Some(a) = search_up(whole, |a| received(&tail, a) >= whole) else {
                 return Ok(None);
             };
             // a ≥ whole by the search: no saturation.
-            let (max_left, take) = self.sent(list, a, a.saturating_sub(whole), true);
+            let (max_left, take) = self.sent(a, a.saturating_sub(whole), true);
             return Ok(Some(Executable {
                 amount: a,
                 max_left,
@@ -350,13 +294,9 @@ impl On<'_, '_> {
                 take,
             }));
         };
-        let amount = if widen {
-            self.widened(list, x, over, all)?
-        } else {
-            over
-        };
+        let amount = if widen { self.widened(x, over)? } else { over };
         // amount ≥ x: the budget receives at least x.
-        let (max_left, take) = self.sent(list, amount, amount.saturating_sub(x), true);
+        let (max_left, take) = self.sent(amount, amount.saturating_sub(x), true);
         let residual = take
             .as_ref()
             .map_or(U256::ZERO, |t| t.quote_amount.saturating_sub(x));
@@ -369,22 +309,32 @@ impl On<'_, '_> {
         }))
     }
 
-    /// A_w, then the raise to the target plus s_min.
-    fn widened(
-        &self,
-        list: &TakeList,
-        x: U256,
-        over: U256,
-        all: &[SimFill],
-    ) -> Result<U256, EngineError> {
-        let stop = self.quote_stop(all, false)?;
+    /// Whether a raise that fills `up`, where the take filled `at`, fills an order that may take up no dust.
+    fn reaches_far(&self, at: &[SimFill], up: &[SimFill]) -> Result<bool, EngineError> {
+        let near = self.dust.near()?;
+        for fill in up {
+            if at.iter().all(|other| other.order != fill.order)
+                && !near.holds(widen(num::to_u256(&num::price_num(fill.tick)?)?))
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// A_w, then the raise to the target plus s_min, unless that fills an order further away.
+    fn widened(&self, x: U256, over: U256) -> Result<U256, EngineError> {
         // Amounts below 2^112 and a stop bound below 2^77 after the min: no saturation.
-        let hi = x.saturating_add(stop.min(MAX_LEFT)).min(MAX_AMOUNT);
+        let hi = x
+            .saturating_add(self.quote_stop(false)?.min(MAX_LEFT))
+            .min(MAX_AMOUNT);
         let mut amount = over;
         if hi > over {
-            let reference = self.walk(list, over, true);
-            let same = |a: U256| match (self.walk(list, a, true), &reference) {
-                (Ok(t), Ok(r)) => t.fills == r.fills,
+            let tail = self.all.from(over, true)?;
+            let units = |a: U256| tail.at(a).map(|end| end.units);
+            let reference = units(over);
+            let same = |a: U256| match (units(a), &reference) {
+                (Ok(units), Ok(reference)) => units == *reference,
                 _ => false,
             };
             amount = if same(hi) {
@@ -393,11 +343,12 @@ impl On<'_, '_> {
                 largest_same(over, hi, same)
             };
         }
+        let walk = |a: U256| self.all.take(a, mode::QUOTE, U256::ZERO);
         for _ in 0..4 {
-            let Ok(at) = self.walk(list, amount, true) else {
+            let Ok(at) = walk(amount) else {
                 break;
             };
-            let Some(s) = self.kept_stop(all, &at.fills)? else {
+            let Some(s) = self.kept_stop(&at.fills)? else {
                 break;
             };
             // x below 2^112 and a stop bound below 2^256 / 2: the sum is compared with MAX_AMOUNT next.
@@ -405,10 +356,10 @@ impl On<'_, '_> {
             if raised <= amount || raised > MAX_AMOUNT {
                 break;
             }
-            let Ok(up) = self.walk(list, raised, true) else {
+            let Ok(up) = walk(raised) else {
                 break;
             };
-            if up.quote_amount < x {
+            if up.quote_amount < x || self.reaches_far(&at.fills, &up.fills)? {
                 break;
             }
             let gain = num::mul(

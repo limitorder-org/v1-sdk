@@ -6,7 +6,7 @@
 //! cargo run -p olobook-sdk --example thin_markets
 //! ```
 //!
-//! Environment: `OLO_API` (default `https://api.limitorder.org`), `OLO_CHAIN` (1, 4663 or 8453; default 1),
+//! Environment: `OLO_API` (default `https://api.limitorder.org`), `OLO_CHAIN` (1, 56, 4663 or 8453; default 1),
 //! `OLO_MARKET` (a market id; default the first default market).
 
 #![expect(clippy::print_stdout, reason = "an example prints what it reads")]
@@ -17,7 +17,7 @@ mod endpoints;
 use endpoints::Error;
 use olobook_core::protocol::ids::MarketId;
 use olobook_sdk::backend::BackendSource;
-use olobook_sdk::backend::types::{DepthQuery, Level};
+use olobook_sdk::backend::types::{DepthQuery, Level, MarketPage};
 
 #[tokio::main]
 async fn main() -> Result<(), Error> {
@@ -39,7 +39,9 @@ fn shown(price: Option<&str>) -> &str {
 
 /// Lists the markets, then shows a market's day and its five best levels a side.
 pub(crate) async fn run(api: &BackendSource, market: Option<MarketId>) -> Result<(), Error> {
-    let info = api.exchange_info(false, None).await?;
+    let info = api
+        .exchange_info(false, MarketPage::default(), None)
+        .await?;
     let markets = &info.value.markets;
     println!("{} markets at block {}", markets.len(), info.view.block);
     for m in markets {
@@ -53,6 +55,9 @@ pub(crate) async fn run(api: &BackendSource, market: Option<MarketId>) -> Result
             if m.default { "  default" } else { "" }
         );
     }
+    if let Some(last) = info.value.next {
+        println!("  more markets follow #{last}: read them with `after` set to it");
+    }
     if let Some(l) = &info.value.listing {
         println!(
             "a listing pays {} wei; fee floor {} ppm, maker share {} bps",
@@ -62,7 +67,7 @@ pub(crate) async fn run(api: &BackendSource, market: Option<MarketId>) -> Result
     let chosen = markets
         .iter()
         .find(|m| market.map_or(m.default, |id| m.market_id == id))
-        .ok_or("no such market")?;
+        .ok_or("no such market on the first page")?;
     let id = chosen.market_id;
     let day = api.ticker_24hr(id, None).await?.value;
     println!(
@@ -81,15 +86,9 @@ pub(crate) async fn run(api: &BackendSource, market: Option<MarketId>) -> Result
     println!("its book at block {}", depth.view.block);
     show("ask", &depth.value.asks);
     show("bid", &depth.value.bids);
-    // The JIT levels are in no book: only a route's hop that carries the flip fills them (BACKEND_API 2).
-    show(
-        "JIT ask",
-        depth.value.jit_asks.as_deref().unwrap_or_default(),
-    );
-    show(
-        "JIT bid",
-        depth.value.jit_bids.as_deref().unwrap_or_default(),
-    );
+    // The JIT levels are in no book: only a take from the wallet that carries the flip fills them (BACKEND_API 2, 3.3).
+    show("JIT ask", &depth.value.jit_asks);
+    show("JIT bid", &depth.value.jit_bids);
     Ok(())
 }
 

@@ -34,7 +34,7 @@ pub const MAX_PROBES: u8 = 15;
 const CAP: U256 = U256::from_limbs([u64::MAX, 0xFFFF_FFFF_FFFF, 0, 0]);
 
 /// The amounts a FlipStrategy rests are capped below 2^112 (`_cap`).
-fn cap(amount: U256) -> U256 {
+pub(super) fn cap(amount: U256) -> U256 {
     amount.min(CAP)
 }
 
@@ -95,10 +95,25 @@ pub fn flip(
     call: &FlipCall,
     now: u64,
 ) -> Result<FlipOutcome, FlipRevert> {
-    let mut trial = view.clone();
-    let outcome = run(&mut trial, c, call, now)?;
-    *view = trial;
-    Ok(outcome)
+    view.attempt(|view| run(view, c, call, now))
+}
+
+/// Whether the flip, alone on the view, grows the pair's leg on the side `is_bid` names. The view is left as it was.
+pub(super) fn grows_alone(
+    view: &mut Overlay<'_>,
+    c: U256,
+    call: &FlipCall,
+    now: u64,
+    is_bid: bool,
+) -> bool {
+    let mut grows = false;
+    // Refused whatever it does, so that its writes are undone.
+    let undone = view.attempt(|view| {
+        let done = run(view, c, call, now);
+        grows = done.is_ok_and(|done| done.grown.iter().any(|(_, bid)| *bid == is_bid));
+        Err::<(), ()>(())
+    });
+    undone.is_err() && grows
 }
 
 /// Who flips, for whom, under which seat.

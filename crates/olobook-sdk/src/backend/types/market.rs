@@ -1,18 +1,18 @@
 //! Market data as the backend writes it (BACKEND_API 1.2, 2): `depth`'s levels, with their orders when asked, `trades`,
-//! `klines` and the tickers. The fields `v1` added after its first backends (1.1) are none where a backend leaves them
-//! out.
+//! `klines` and the tickers.
 
 use alloy_primitives::{Address, B256, U256};
 use olobook_core::protocol::ids::{MarketId, Tick, VersionNo};
 use serde_json::Value;
 
-use super::{BookOrder, JitOrder, later_field, named, owned, small, small_or_null};
+use super::{BookOrder, JitOrder, named, next_market, rows, small, small_or_null};
 use crate::wire::{self, WireError};
 
 /// A level of the book (BACKEND_API 2, `[price, tick, baseAmount]`, and `[price, tick, baseAmount, orders]` with
 /// `orders=true`): resting orders at a tick, before fees, of `O`, a [`BookOrder`] for a level of `bids` or `asks` and a
 /// [`JitOrder`] for a JIT level.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Level<O = BookOrder> {
     /// The tick's price (1.2), null when a token's decimals are unknown.
     pub price: Option<String>,
@@ -28,7 +28,8 @@ pub struct Level<O = BookOrder> {
 impl<O> Level<O> {
     /// A level, its fourth place, the orders, read by `order` when it has one.
     fn read_with(v: &Value, order: fn(&Value) -> Result<O, WireError>) -> Result<Self, WireError> {
-        let names: &[&str] = if v.as_array().is_some_and(|p| p.len() > 3) {
+        let with_orders = v.as_array().is_some_and(|p| p.len() > 3);
+        let names: &[&str] = if with_orders {
             &["price", "tick", "baseAmount", "orders"]
         } else {
             &["price", "tick", "baseAmount"]
@@ -38,9 +39,9 @@ impl<O> Level<O> {
             price: wire::text_or_null(&level, "price")?,
             tick: Tick(small(&level, "tick")?),
             base: wire::amount(&level, "baseAmount")?,
-            orders: later_field(&level, "orders", |l, name| {
-                wire::list(l, name)?.iter().map(order).collect()
-            })?,
+            orders: with_orders
+                .then(|| rows(&level, "orders", order))
+                .transpose()?,
         })
     }
 }
@@ -61,6 +62,7 @@ impl Level<JitOrder> {
 
 /// A market's book (BACKEND_API 2, `GET depth`): levels best first.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Depth {
     /// The bids, the highest first.
     pub bids: Vec<Level>,
@@ -68,26 +70,20 @@ pub struct Depth {
     pub asks: Vec<Level>,
     /// The JIT bids of the market's (or the pair's) Flip to Make pairs: each flip-pending leg's fill shown on its
     /// pair's other side at that leg's tick (IS ALGORITHMS 7.3), best first. In no book: a take on the book cannot fill
-    /// them, only a route's hop that carries the flip. None from a backend that predates them (1.1).
-    pub jit_bids: Option<Vec<Level<JitOrder>>>,
+    /// them, only a route's hop that carries the flip.
+    pub jit_bids: Vec<Level<JitOrder>>,
     /// The JIT asks, likewise.
-    pub jit_asks: Option<Vec<Level<JitOrder>>>,
+    pub jit_asks: Vec<Level<JitOrder>>,
 }
 
 impl Depth {
     /// `bids`, `asks`, `jitBids` and `jitAsks`.
     pub fn read(v: &Value) -> Result<Self, WireError> {
-        let side = |v: &Value, name: &str| -> Result<Vec<Level>, WireError> {
-            wire::list(v, name)?.iter().map(Level::read).collect()
-        };
-        let jit = |v: &Value, name: &str| -> Result<Vec<Level<JitOrder>>, WireError> {
-            wire::list(v, name)?.iter().map(Level::read_jit).collect()
-        };
         Ok(Self {
-            bids: side(v, "bids")?,
-            asks: side(v, "asks")?,
-            jit_bids: later_field(v, "jitBids", jit)?,
-            jit_asks: later_field(v, "jitAsks", jit)?,
+            bids: rows(v, "bids", Level::read)?,
+            asks: rows(v, "asks", Level::read)?,
+            jit_bids: rows(v, "jitBids", Level::read_jit)?,
+            jit_asks: rows(v, "jitAsks", Level::read_jit)?,
         })
     }
 }
@@ -112,11 +108,12 @@ pub struct DepthQuery {
 
 /// A fill (BACKEND_API 2, `GET trades`; 6, `@trade`).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Trade {
     /// `<block>.<logIndex>.<subIndex>`.
     pub id: String,
-    /// Its market; none from a backend that predates it (1.1).
-    pub market_id: Option<MarketId>,
+    /// Its market.
+    pub market_id: MarketId,
     /// The tick's price (1.2).
     pub price: Option<String>,
     /// The order's tick.
@@ -131,19 +128,16 @@ pub struct Trade {
     pub is_buyer_maker: bool,
     /// Its transaction.
     pub tx: B256,
-    /// The wallet behind the take, the take's owner (IS API 3.3 `takerOwner`); none from a backend that predates it
-    /// (1.1).
-    pub taker: Option<Address>,
-    /// The account whose order filled, the wallet or one of its Broker clones (4.3; IS API 3.3 `maker`); none from a
-    /// backend that predates it.
-    pub maker: Option<Address>,
-    /// The wallet behind it, a Broker clone's owner, else the account itself (IS API 3.3 `owner`; IS EVENTS 1.4); none
-    /// from a backend that predates it.
-    pub maker_owner: Option<Address>,
-    /// The fill's maker rebate, quote wei (IS ALGORITHMS 6, per fill); none from a backend that predates it.
-    pub rebate: Option<U256>,
-    /// The market's version the fill took; none from a backend that predates it.
-    pub version: Option<VersionNo>,
+    /// The wallet behind the take, the take's owner (IS API 3.3 `takerOwner`; IS EVENTS 7.2).
+    pub taker_owner: Address,
+    /// The account whose order filled, the wallet or one of its Broker clones (4.3; IS API 3.3 `maker`).
+    pub maker: Address,
+    /// The wallet behind it, a Broker clone's owner, else the account itself (IS API 3.3 `owner`; IS EVENTS 1.4).
+    pub maker_owner: Address,
+    /// The fill's maker rebate, quote wei (IS ALGORITHMS 6, per fill).
+    pub rebate: U256,
+    /// The market's version the fill took.
+    pub version: VersionNo,
 }
 
 impl Trade {
@@ -151,7 +145,7 @@ impl Trade {
     pub fn read(v: &Value) -> Result<Self, WireError> {
         Ok(Self {
             id: wire::text(v, "id")?.to_owned(),
-            market_id: later_field(v, "marketId", small)?.map(MarketId),
+            market_id: MarketId(small(v, "marketId")?),
             price: wire::text_or_null(v, "price")?,
             tick: Tick(small(v, "tick")?),
             base: wire::amount(v, "base")?,
@@ -159,11 +153,11 @@ impl Trade {
             time: wire::number(v, "time")?,
             is_buyer_maker: wire::flag(v, "isBuyerMaker")?,
             tx: wire::hash(v, "tx")?,
-            taker: later_field(v, "taker", wire::address)?,
-            maker: later_field(v, "maker", wire::address)?,
-            maker_owner: later_field(v, "makerOwner", wire::address)?,
-            rebate: later_field(v, "rebate", wire::amount)?,
-            version: later_field(v, "version", small)?.map(VersionNo),
+            taker_owner: wire::address(v, "takerOwner")?,
+            maker: wire::address(v, "maker")?,
+            maker_owner: wire::address(v, "makerOwner")?,
+            rebate: wire::amount(v, "rebate")?,
+            version: VersionNo(small(v, "version")?),
         })
     }
 }
@@ -212,6 +206,7 @@ impl TradePage {
 
 /// A page of fills (BACKEND_API 2, `GET trades`): newest first, or oldest first after a cursor or from a block.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Trades {
     /// The block the fills were read at.
     pub as_of_block: u64,
@@ -219,8 +214,7 @@ pub struct Trades {
     pub trades: Vec<Trade>,
     /// The next page's cursor, the indexing service's (1.6). After a newest-first page, the next one's `before`, none at
     /// the oldest fill. After an oldest-first page, the next one's `after`: its last fill's cursor, or on an empty page
-    /// the request's own `after`, and none for a `fromBlock` request, which a client asks again. None from a backend
-    /// that predates pages (1.1).
+    /// the request's own `after`, and none for a `fromBlock` request, which a client asks again.
     pub next: Option<String>,
 }
 
@@ -233,13 +227,14 @@ impl Trades {
                 .iter()
                 .map(Trade::read)
                 .collect::<Result<_, _>>()?,
-            next: later_field(v, "next", owned)?,
+            next: wire::text_or_null(v, "next")?,
         })
     }
 }
 
 /// A candle's interval (BACKEND_API 2, `GET klines`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Interval {
     /// `1m`.
     M1,
@@ -292,6 +287,7 @@ impl std::str::FromStr for Interval {
 /// A candle (BACKEND_API 2, Binance's array form `[openTime, open, high, low, close, baseVolume, closeTime,
 /// quoteVolume, trades]`): prices as 1.2's, volumes in wei, times in unix milliseconds.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Kline {
     /// The span's start.
     pub open_time: u64,
@@ -347,8 +343,10 @@ impl Kline {
 
 /// A market's candles (BACKEND_API 2, `GET klines`), oldest first.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Klines {
-    /// The last block the backend's fills job read; null before it started.
+    /// The block the candles are complete up to, which can stay below the newest that the backend's fills job read
+    /// (BACKEND_API 1.4, 2); none before it started.
     pub as_of_block: Option<u64>,
     /// The candles.
     pub klines: Vec<Kline>,
@@ -380,8 +378,33 @@ pub struct KlineRange {
     pub limit: Option<u32>,
 }
 
+/// A page of every market's tickers (BACKEND_API 2): `GET ticker/24hr`'s, of [`Ticker24h`], or `GET ticker/price`'s, of
+/// [`TickerPrice`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Tickers<T> {
+    /// The page's tickers, one a market, in market id order.
+    pub tickers: Vec<T>,
+    /// The next page's [`MarketPage::after`](super::MarketPage::after); none when no market follows.
+    pub next: Option<MarketId>,
+}
+
+impl<T> Tickers<T> {
+    /// `{ tickers, next }`, each ticker read by `ticker`.
+    fn read(
+        v: &Value,
+        ticker: impl FnMut(&Value) -> Result<T, WireError>,
+    ) -> Result<Self, WireError> {
+        Ok(Self {
+            tickers: rows(v, "tickers", ticker)?,
+            next: next_market(v)?,
+        })
+    }
+}
+
 /// A market's 24-hour ticker (BACKEND_API 2, `GET ticker/24hr`): prices as 1.2's, null when unknown.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Ticker24h {
     /// `BASE-QUOTE` (1.3).
     pub symbol: String,
@@ -407,11 +430,9 @@ pub struct Ticker24h {
     pub quote_volume: U256,
     /// That volume in USD, floored to 2 places; null without a USD price.
     pub quote_volume_usd: Option<String>,
-    /// Their fees, the maker's and the protocol's parts together, in quote wei; none from a backend that predates it
-    /// (1.1).
-    pub quote_fee: Option<U256>,
-    /// The base token's USD price per whole token, floored to 18 places (IS ALGORITHMS 4); none without one, and from
-    /// a backend that predates it.
+    /// Their fees, the maker's and the protocol's parts together, in quote wei.
+    pub quote_fee: U256,
+    /// The base token's USD price per whole token, floored to 18 places (IS ALGORITHMS 4); none without one.
     pub base_usd_price: Option<String>,
     /// The quote token's, likewise.
     pub quote_usd_price: Option<String>,
@@ -433,20 +454,21 @@ impl Ticker24h {
             count: wire::number(v, "count")?,
             quote_volume: wire::amount(v, "quoteVolume")?,
             quote_volume_usd: wire::text_or_null(v, "quoteVolumeUsd")?,
-            quote_fee: later_field(v, "quoteFee", wire::amount)?,
-            base_usd_price: later_field(v, "baseUsdPrice", owned)?,
-            quote_usd_price: later_field(v, "quoteUsdPrice", owned)?,
+            quote_fee: wire::amount(v, "quoteFee")?,
+            base_usd_price: wire::text_or_null(v, "baseUsdPrice")?,
+            quote_usd_price: wire::text_or_null(v, "quoteUsdPrice")?,
         })
     }
 
-    /// Every market's, `tickers`.
-    pub fn read_all(v: &Value) -> Result<Vec<Self>, WireError> {
-        wire::list(v, "tickers")?.iter().map(Self::read).collect()
+    /// A page of every market's.
+    pub fn read_all(v: &Value) -> Result<Tickers<Self>, WireError> {
+        Tickers::read(v, Self::read)
     }
 }
 
 /// A market's last price (BACKEND_API 2, `GET ticker/price`).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct TickerPrice {
     /// `BASE-QUOTE` (1.3).
     pub symbol: String,
@@ -466,8 +488,8 @@ impl TickerPrice {
         })
     }
 
-    /// Every market's, `tickers`.
-    pub fn read_all(v: &Value) -> Result<Vec<Self>, WireError> {
-        wire::list(v, "tickers")?.iter().map(Self::read).collect()
+    /// A page of every market's.
+    pub fn read_all(v: &Value) -> Result<Tickers<Self>, WireError> {
+        Tickers::read(v, Self::read)
     }
 }

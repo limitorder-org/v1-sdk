@@ -6,8 +6,6 @@ pub mod client;
 pub mod stream;
 pub mod types;
 
-pub use client::{
-    BackendSource, BuildResponse, DiscoveredContracts, SDK_VERSION, Timeouts, build_request,
-};
+pub use client::{BackendSource, DiscoveredContracts, SDK_VERSION, Timeouts, build_request};
 pub use stream::{BackendStream, StreamEvent, StreamOptions, Topic};
-pub use types::{BackendView, Viewed};
+pub use types::{BackendView, BuildResponse, QuoteMaker, QuoteQuery, Viewed};

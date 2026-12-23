@@ -8,13 +8,14 @@ use olobook_core::protocol::ids::{MarketId, Tick, VersionNo};
 use olobook_core::protocol::intent::Side;
 use serde_json::Value;
 
-use super::orders::{FilledOrder, side};
+use super::orders::{OrderName, side};
 use super::{amount_or_null, or_null, small, small_or_null};
 use crate::wire::{self, WireError};
 
 /// Saved vs taking (BACKEND_API 5.4, the indexing service's, IS API 3.2): what an order's fills saved against taking
 /// the same size, signed quote wei (IS ALGORITHMS 8.3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct SavedVsTaking {
     /// The spread part.
     pub spread: I256,
@@ -72,6 +73,7 @@ fn signed(v: &Value, name: &str) -> Result<I256, WireError> {
 
 /// A rebate row's kind (BACKEND_API 5.4).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum RebateKind {
     /// `unclaimed`: an order with fills not claimed.
     Unclaimed,
@@ -79,12 +81,13 @@ pub enum RebateKind {
     Claim,
     /// `batch_settle`: a batch call that settled fills.
     BatchSettle,
-    /// A value this version does not know, as sent (1.1: `v1` only grows).
+    /// A value this version does not know, as sent (1.1).
     Other(String),
 }
 
 /// A batch settle's call (BACKEND_API 5.4 `call`): its `BatchUpdated` log.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct BatchCall {
     /// The block.
     pub block: u64,
@@ -94,6 +97,7 @@ pub struct BatchCall {
 
 /// A row of a wallet's rebates (BACKEND_API 5.4): one order's rebate, or one batch call's.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct RebateRow {
     /// Its kind.
     pub kind: RebateKind,
@@ -111,8 +115,8 @@ pub struct RebateRow {
     pub market_id: MarketId,
     /// The market's version.
     pub version: VersionNo,
-    /// The order; a batch settle's is its slot alone.
-    pub order: FilledOrder,
+    /// The order's name (1.2); a batch settle's is its slot's, of `kind` `slot`.
+    pub order: OrderName,
     /// Its side; none for a batch settle.
     pub side: Option<Side>,
     /// Its tick; none for a batch settle.
@@ -149,7 +153,7 @@ impl RebateRow {
             tx: wire::hash(v, "tx")?,
             market_id: MarketId(small(v, "marketId")?),
             version: VersionNo(small(v, "version")?),
-            order: FilledOrder::read(wire::field(v, "order")?)?,
+            order: OrderName::read(wire::field(v, "order")?)?,
             side: or_null(wire::field(v, "side")?, |_| side(v, "side"))?,
             tick: small_or_null(v, "tick")?.map(Tick),
             price: wire::text_or_null(v, "price")?,
@@ -169,6 +173,7 @@ impl RebateRow {
 
 /// A market's part of the last 24 hours (BACKEND_API 5.4 `markets`).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct MarketRebate {
     /// The market.
     pub market_id: MarketId,
@@ -176,12 +181,14 @@ pub struct MarketRebate {
     pub apr: Option<String>,
     /// Its rebate, quote wei; none when the last 24 hours are not covered.
     pub rebate_24h: Option<U256>,
-    /// Its average liquidity, quote wei.
+    /// What its APR divides by, quote wei: its average liquidity, never less than the value of the orders that earned
+    /// the rebate; the average alone when the last 24 hours are not covered.
     pub avg_liquidity_24h: U256,
 }
 
 /// One of the last 24 hours' 15-minute cells (BACKEND_API 5.4 `cells`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct RebateCell {
     /// The rebate, quote wei.
     pub rebate: U256,
@@ -193,6 +200,7 @@ pub struct RebateCell {
 
 /// The figures over a page's rows (BACKEND_API 5.4 `summary`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct RebateSummary {
     /// Their saved vs taking.
     pub saved_vs_taking: SavedVsTaking,
@@ -204,6 +212,7 @@ pub struct RebateSummary {
 
 /// The scope's rebates ever paid and owed now (BACKEND_API 5.4 `lifetime`), quote wei.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct RebateLifetime {
     /// What the scope's orders were ever paid; none when the indexing service imported its deployment from a snapshot,
     /// whose tables lack the orders that ended before the import.
@@ -214,6 +223,7 @@ pub struct RebateLifetime {
 
 /// A page of a wallet's maker rebates in one market or a pair's markets (BACKEND_API 5.4).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Rebates {
     /// The block the indexing service was read at.
     pub as_of_block: u64,
@@ -225,7 +235,8 @@ pub struct Rebates {
     pub covered_24h: bool,
     /// Why not, `history_incomplete`; none when it does.
     pub uncovered_reason: Option<String>,
-    /// The last 24 hours' average liquidity, quote wei.
+    /// What the APR divides by, quote wei: the last 24 hours' average liquidity, never less than the value of the
+    /// orders that earned the rebate; the average alone when they are not covered. Not the sum of the markets'.
     pub avg_liquidity_24h: U256,
     /// The same per market of the scope.
     pub markets: Vec<MarketRebate>,

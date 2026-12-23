@@ -40,8 +40,8 @@ impl Valuation {
         }))
     }
 
-    /// The value of `amount` of `token`: itself for the quote, `floor(amount × V)` for the base, none for another
-    /// token.
+    /// The value of `amount` of `token`: itself for the quote, `floor(amount × V)` for the base, none for another token
+    /// or when it does not fit 256 bits.
     pub(crate) fn value(
         &self,
         token: TokenId,
@@ -50,7 +50,7 @@ impl Valuation {
         if token == self.quote {
             Ok(Some(amount))
         } else if token == self.base {
-            floor_times(amount, &self.price).map(Some)
+            floor_times(amount, &self.price)
         } else {
             Ok(None)
         }

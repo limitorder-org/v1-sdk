@@ -1,5 +1,6 @@
-//! The bounds a request does not read (TRANSACTIONS 1, "The bounds each request reads", "—"): each refused alone, by the
-//! builder and by the checks before signing on calldata built without it.
+//! The bounds a request does not read (TRANSACTIONS 1, "The bounds each request reads", "—") and what another request
+//! alone reads (BACKEND_API 3.6): each refused alone, by the builder and by the checks before signing on calldata built
+//! without it.
 
 use super::*;
 
@@ -188,7 +189,7 @@ fn a_take_refuses_another_requests_rounding() {
 
 /// Spec: TRANSACTIONS 1 (a bound the request does not read is refused, before anything else of the request is read: a
 /// cancel's or a claim's deadline whatever its order, an amend's deadline though its required maxIn is missing);
-/// BACKEND_API 1.5 (-1013 before -2011 or a preview)
+/// BACKEND_API 1.5 (-1013 before -2011 or a missing bound)
 #[test]
 fn a_bound_not_read_is_refused_before_anything_else() {
     let mut chain = worked();
@@ -221,5 +222,116 @@ fn a_bound_not_read_is_refused_before_anything_else() {
             refused("deadline"),
             "{action:?}"
         );
+    }
+}
+
+/// A request of every row of BACKEND_API 3.1 but the router's, a LIMIT GTC's both forms and a cancel and a claim among
+/// them, with the bounds that each requires, on [`with_a_filled_ask`].
+fn every_row_but_the_routers(chain: &Chain) -> Vec<(Intent, ConfirmedBounds)> {
+    let token = chain.state.book().token(TokenId(2)).unwrap().address;
+    let amount = u(5_000_000);
+    let order = OrderRef::Pool {
+        version: VersionNo(1),
+        pos: Pos(7),
+    };
+    let none = ConfirmedBounds::default();
+    let at = |tick| ConfirmedBounds {
+        limit_tick: Some(Tick(tick)),
+        ..none
+    };
+    let gtc = buy_quantity(1_000_000, OrderType::Limit, Some(TimeInForce::Gtc));
+    let crossing = ConfirmedBounds {
+        version: Some(VersionNo(1)),
+        ..at(ASK)
+    };
+    let ask = LadderOrder {
+        is_bid: false,
+        tick: Tick(ASK + 10),
+        amount: u(1_000_000),
+    };
+    let ladder = Action::Ladder {
+        slot: Slot(7),
+        orders: [Some(ask), None, None, None],
+        mask: None,
+    };
+    let amend = Action::Amend {
+        order,
+        new_tick: Tick(ASK + 1),
+        new_quantity: u(1_000_000),
+    };
+    let max_in = ConfirmedBounds {
+        max_in: Some(amount),
+        ..none
+    };
+    let maker = buy_quantity(1_000_000, OrderType::LimitMaker, None);
+    let wallet = |action, bounds| (intent(action, Funding::Wallet), bounds);
+    vec![
+        (
+            intent(
+                buy_quantity(1_111_000, OrderType::Market, None),
+                Funding::BookThenWallet,
+            ),
+            take_bounds(),
+        ),
+        wallet(gtc, at(ASK - 1)),
+        wallet(gtc, crossing),
+        wallet(maker, at(ASK - 1)),
+        wallet(amend, max_in),
+        wallet(Action::Cancel { order }, none),
+        wallet(Action::Claim { order }, none),
+        wallet(ladder, none),
+        wallet(Action::Deposit { token, amount }, none),
+        wallet(Action::Withdraw { token, amount }, none),
+    ]
+}
+
+/// Spec: BACKEND_API 3.6 (`nativeIn` and `nativeOut`, like `recipient` and `maxFlips`, on the router rows only;
+/// `release` a cancel's and a claim's); TRANSACTIONS 1 (what a request does not read is refused by its name, never
+/// built or signed as if it were not given), 5 (check 7)
+#[test]
+fn what_only_another_request_reads_is_neither_built_nor_signed() {
+    let chain = with_a_filled_ask();
+    let view = Overlay::new(&chain.state);
+    for (i, bounds) in every_row_but_the_routers(&chain) {
+        let plain = build(&view, &i, &bounds, &ctx()).unwrap_or_else(|e| panic!("{i:?}: {e}"));
+        let signed = |i: &Intent| {
+            let side = Some(false);
+            checked(verify_with(&chain, i, &bounds, &plain, side, None))
+        };
+        assert_eq!(signed(&i), Ok(()), "{i:?}");
+        let mut given = vec![
+            (
+                Intent {
+                    native_in: true,
+                    ..i
+                },
+                "nativeIn",
+            ),
+            (
+                Intent {
+                    native_out: true,
+                    ..i
+                },
+                "nativeOut",
+            ),
+        ];
+        if !matches!(i.action, Action::Cancel { .. } | Action::Claim { .. }) {
+            let to = |release| Intent {
+                release: Some(release),
+                ..i
+            };
+            given.extend([Release::Book, Release::Wallet].map(|r| (to(r), "release")));
+        }
+        for (named, parameter) in given {
+            let illegal = Illegal { parameter };
+            assert_eq!(
+                (built(build(&view, &named, &bounds, &ctx())), signed(&named)),
+                (
+                    Err(BuildError::Illegal(illegal)),
+                    Err(Refusal::Illegal(illegal))
+                ),
+                "{named:?}"
+            );
+        }
     }
 }

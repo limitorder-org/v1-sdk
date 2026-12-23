@@ -6,10 +6,10 @@ use alloy_primitives::{Address, U256};
 use super::*;
 use crate::derived::fixtures::{clone, owner, with_clone};
 use crate::engine::fixtures::*;
-use crate::protocol::calls::{BookCall, BrokerCall};
-use crate::protocol::ids::Slot;
+use crate::protocol::calls::{BookCall, BrokerCall, RouterCall};
+use crate::protocol::ids::{Pos, Slot, VersionNo};
 use crate::protocol::intent::{
-    ApprovalMode, LadderOrder, OrderRef, OrderType, Release, TimeInForce,
+    Amount, ApprovalMode, LadderOrder, OrderType, Release, Side, TimeInForce,
 };
 use crate::state::test_support::logs::*;
 
@@ -18,6 +18,8 @@ fn u(v: u64) -> U256 {
 }
 
 mod bounds;
+mod properties;
+mod router;
 
 const ROUTER: Address = Address::repeat_byte(0x77);
 const CLONE: Address = Address::repeat_byte(0xc1);
@@ -29,6 +31,7 @@ fn ctx() -> BuildContext {
         weth: None,
         fee_on_transfer: BTreeSet::new(),
         seed: 9,
+        gas: GasPrices::default(),
     }
 }
 
@@ -43,7 +46,9 @@ fn intent(action: Action, funding: Funding) -> Intent {
         release: None,
         approval: ApprovalMode::Exact,
         native_in: false,
-        unwrap_out: false,
+        native_out: false,
+        recipient: None,
+        max_flips: None,
     }
 }
 
@@ -110,10 +115,12 @@ fn a_wallet_market_buy_is_a_router_swap() {
         (b.enforced.max_in, b.enforced.min_out),
         (Some(u(2_700_000)), Some(u(1_111_000)))
     );
-    assert_eq!(b.estimated.take.unwrap().quote_amount, u(2_627_283));
+    assert_eq!(b.estimated.unwrap().amount_in, u(2_627_283));
+    // A take is no limit order, and makes none.
+    assert_eq!((b.crosses, b.expected_order), (None, None));
 }
 
-/// Spec: TRANSACTIONS 1 (a take build without the confirmed bounds answers a preview; a hard constraint no entry
+/// Spec: TRANSACTIONS 1 (a take build without the confirmed bounds is refused; a hard constraint no entry
 /// enforces is `unenforceable`, naming it; the deadline only on router rows, TRANSACTIONS 3); BACKEND_API 3.5 (the
 /// rounding held to the confirmed bound)
 #[test]
@@ -130,7 +137,7 @@ fn bounds_the_build_cannot_enforce_are_refused() {
     };
     assert_eq!(
         build(&view, &market, &no_limit, &ctx()),
-        Err(BuildError::Preview {
+        Err(BuildError::MissingBounds {
             missing: vec!["limitTick"]
         })
     );
@@ -140,7 +147,7 @@ fn bounds_the_build_cannot_enforce_are_refused() {
     };
     assert_eq!(
         build(&view, &market, &no_min, &ctx()),
-        Err(BuildError::Preview {
+        Err(BuildError::MissingBounds {
             missing: vec!["minOut"]
         })
     );
@@ -184,12 +191,12 @@ fn bounds_the_build_cannot_enforce_are_refused() {
     assert!(build(&view, &market, &none_held, &fot).is_ok());
 }
 
-/// Spec: BACKEND_API 3.6 (a preview's `missing`: every bound the request requires that it lacks, at once, in
-/// TRANSACTIONS 1's order: `limitTick`, `maxIn`, `minOut`, the rounding bound, then `version`); TRANSACTIONS 1 (a router
-/// swap requires limitTick, maxIn, minOut and its rounding bound, a book take limitTick and its rounding bound; a take
-/// its version)
+/// Spec: BACKEND_API 3.6 (`details.missing`: every bound the request requires that it lacks, at once, in
+/// TRANSACTIONS 1's order: `limitTick`, `maxIn`, `minOut`, the rounding bound, then `version`); TRANSACTIONS 1 (a
+/// router swap requires limitTick, maxIn, minOut and its rounding bound, a book take limitTick and its rounding bound;
+/// a take its version)
 #[test]
-fn a_preview_lists_every_bound_it_lacks() {
+fn a_refusal_lists_every_bound_the_build_lacks() {
     let chain = worked();
     let view = Overlay::new(&chain.state);
     let none = ConfirmedBounds::default();
@@ -199,7 +206,7 @@ fn a_preview_lists_every_bound_it_lacks() {
     );
     assert_eq!(
         build(&view, &swap, &none, &ctx()),
-        Err(BuildError::Preview {
+        Err(BuildError::MissingBounds {
             missing: vec!["limitTick", "maxIn", "minOut", "maxExtraOut", "version"]
         })
     );
@@ -209,7 +216,7 @@ fn a_preview_lists_every_bound_it_lacks() {
     );
     assert_eq!(
         build(&view, &book_take, &none, &ctx()),
-        Err(BuildError::Preview {
+        Err(BuildError::MissingBounds {
             missing: vec!["limitTick", "maxExtraOut", "version"]
         })
     );
@@ -219,7 +226,7 @@ fn a_preview_lists_every_bound_it_lacks() {
     };
     assert_eq!(
         build(&view, &swap, &no_version, &ctx()),
-        Err(BuildError::Preview {
+        Err(BuildError::MissingBounds {
             missing: vec!["version"]
         })
     );
@@ -261,8 +268,8 @@ fn a_book_take_settles_by_its_funding() {
         panic!("a book take")
     };
     assert_eq!(p.mode, mode::FOK | mode::AUTO);
-    // A base-mode buy's input is bounded by the ticks: 1,120,000 at P 2.34567 is 2,627,150.4, so 2,627,151 + ceil(131.36)
-    // = 2,627,283.
+    // A base-mode buy's input is bounded by the ticks: 1,120,000 at P 2.34567 is 2,627,150.4, so 2,627,151 +
+    // ceil(131.36) = 2,627,283.
     assert_eq!(
         then.needs,
         vec![Need {
@@ -326,7 +333,12 @@ fn a_resting_limit_is_a_place() {
             amount: u(2_345_660)
         }]
     );
-    assert_eq!(b.estimated.expected.map(|e| e.1), Some(p.pos));
+    let lands = OrderRef::Pool {
+        version: VersionNo(1),
+        pos: p.pos,
+    };
+    assert_eq!((b.crosses, b.expected_order), (Some(false), Some(lands)));
+    assert_eq!(b.estimated, None);
     let maker = intent(
         buy_quantity(1_000_000, OrderType::LimitMaker, None),
         Funding::BookOnly,
@@ -652,10 +664,10 @@ fn a_wallets_market_buy_fills_its_clones_ask_and_leaves_its_own_out() {
     assert_eq!(positions_of(&swap.list)[0], (7, MID));
     assert!(!positions_of(&swap.list).iter().any(|(pos, _)| *pos == 8));
     // 500,000 × 2.345 = 1,172,500 exactly; its fee ceil(58.625) = 59.
-    let take = b.estimated.take.unwrap();
+    let take = b.estimated.unwrap();
     assert_eq!(
-        (take.base, take.quote, take.fee),
-        (u(500_000), u(1_172_500), u(59))
+        (take.amount_out, take.amount_in, take.fee),
+        (u(500_000), u(1_172_559), u(59))
     );
 }
 
@@ -678,9 +690,9 @@ fn a_clones_market_buy_leaves_its_own_ask_out_and_fills_the_wallets() {
     assert_eq!(positions_of(list)[0], (8, MID - 10));
     assert!(!positions_of(list).iter().any(|(pos, _)| *pos == 7));
     // 500,000 × 2.3449 = 1,172,450 exactly; its fee ceil(58.6225) = 59.
-    let take = b.estimated.take.unwrap();
+    let take = b.estimated.unwrap();
     assert_eq!(
-        (take.base, take.quote, take.fee),
-        (u(500_000), u(1_172_450), u(59))
+        (take.amount_out, take.amount_in, take.fee),
+        (u(500_000), u(1_172_509), u(59))
     );
 }

@@ -16,7 +16,7 @@ use super::market::config;
 use super::ops::{cancel, deposit, k, place, stream};
 use super::periphery_logs::*;
 use super::pool::P1;
-use super::scenario_a::{book_logs, clone, listed_with_clone, owner, step};
+use super::scenario_a::{book_logs, clone, factory, listed_with_clone, owner, step};
 use crate::protocol::ids::{MarketId, Tick, TokenId};
 use crate::state::rows::TransferDirection;
 use crate::state::types::HostingTotal;
@@ -25,6 +25,15 @@ const T09: u32 = 34_100_000;
 
 fn third() -> Address {
     Address::repeat_byte(0xc3)
+}
+
+/// A second clone, of another owner.
+fn other() -> Address {
+    Address::repeat_byte(0xc2)
+}
+
+fn other_owner() -> Address {
+    Address::repeat_byte(0x0b)
 }
 
 /// C deposits `amount` of `token` (registry id `id`) from O's wallet: an Ops DEPOSIT, then the Transfer it pulls.
@@ -47,10 +56,14 @@ fn deposited(chain: &mut Chain, token: Address, id: u32, amount: u64) -> Option<
 }
 
 fn totals(chain: &Chain, token: u32) -> HostingTotal {
+    totals_of(chain, clone(), token)
+}
+
+fn totals_of(chain: &Chain, of: Address, token: u32) -> HostingTotal {
     *chain
         .state
         .book()
-        .hosting_total((clone(), TokenId(token)))
+        .hosting_total((of, TokenId(token)))
         .unwrap()
 }
 
@@ -132,4 +145,37 @@ fn deposits_are_valued_in_the_home_market() {
         (broker.home_market_id, broker.home_tick),
         (Some(MarketId(1)), Some(Tick(T09)))
     );
+}
+
+/// Spec: ALGORITHMS 11.2 (the home-setting transaction values the totals of its own clone); EVENTS 7.4, 7.5 (a home
+/// is the clone's own: another clone's totals keep no value until its own home is set)
+#[test]
+fn a_home_values_its_own_clones_totals_alone() {
+    let mut chain = listed_with_clone();
+    step(
+        &mut chain,
+        vec![
+            by(other(), clone_initialized(other_owner())),
+            by(factory(), broker_created(other_owner(), other())),
+        ],
+    );
+    assert_eq!(deposited(&mut chain, base_token(), 1, 1_001), None);
+    step(
+        &mut chain,
+        vec![
+            by(book(), ops(other(), &stream(&[], &[deposit(1, 2_002)]))),
+            by(base_token(), transfer(other_owner(), book(), 2_002)),
+        ],
+    );
+    assert_eq!(totals_of(&chain, other(), 1), hosting(2_002, None, None));
+
+    let placed_and_cancelled = stream(&[k()], &[place(0, T09, true, 2_000_000, 1), cancel(0, 1)]);
+    step(
+        &mut chain,
+        vec![by(book(), ops(clone(), &placed_and_cancelled))],
+    );
+    assert_eq!(totals(&chain, 1), hosting(1_001, Some(900), Some(0)));
+    assert_eq!(totals_of(&chain, other(), 1), hosting(2_002, None, None));
+    let broker = chain.state.book().broker(other()).unwrap();
+    assert_eq!((broker.home_market_id, broker.home_tick), (None, None));
 }

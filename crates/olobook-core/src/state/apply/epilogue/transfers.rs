@@ -6,6 +6,7 @@
 use alloy_primitives::{Address, U256};
 use std::collections::BTreeSet;
 
+use crate::protocol::amount::{held_add, held_next};
 use crate::protocol::events::Transfer;
 use crate::protocol::ids::TokenId;
 use crate::state::apply::context::{BookCall, LogAt, Moves, Settle, TxEntry, TxState};
@@ -204,15 +205,10 @@ fn rows(
     rows
 }
 
-/// `a + b` of two values, none when either is none (ALGORITHMS.md 11.2: a null value stays null).
-fn add_value(a: Option<U256>, b: Option<U256>, at: &LogAt) -> Result<Option<U256>, ApplyError> {
-    match (a, b) {
-        (Some(a), Some(b)) => a
-            .checked_add(b)
-            .map(Some)
-            .ok_or(at.state("a Hosting total's value")),
-        (None, _) | (_, None) => Ok(None),
-    }
+/// `a + b` of two values, none when either is none or the sum does not fit 256 bits (ALGORITHMS.md 11.2: a null value
+/// stays null).
+fn add_value(a: Option<U256>, b: Option<U256>) -> Option<U256> {
+    a?.checked_add(b?)
 }
 
 /// Every Hosting total of a clone whose home market the transaction set, valued at its `V` (ALGORITHMS.md 11.2).
@@ -225,8 +221,7 @@ fn value_totals(state: &mut DeploymentState, at: &LogAt, clone: Address) -> Resu
     };
     let totals: Vec<((Address, TokenId), HostingTotal)> = state
         .book()
-        .hosting()
-        .filter(|((c, _), _)| *c == clone)
+        .clone_hosting(clone)
         .map(|(key, total)| (*key, *total))
         .collect();
     for (key, mut total) in totals {
@@ -243,7 +238,8 @@ fn value_totals(state: &mut DeploymentState, at: &LogAt, clone: Address) -> Resu
     Ok(())
 }
 
-/// One row's effect on its clone's totals (EVENTS.md 7.4, "Totals"), valuing it when the clone has a home market.
+/// One row's effect on its clone's totals (EVENTS.md 7.4, "Totals"; the amounts held at 2^256 − 1, 1.5), valuing it when
+/// the clone has a home market.
 fn count(
     state: &mut DeploymentState,
     at: &LogAt,
@@ -253,10 +249,7 @@ fn count(
         return Ok(());
     };
     if !row.attributed {
-        broker.unknown_transfers = broker
-            .unknown_transfers
-            .checked_add(1)
-            .ok_or(at.state("a clone's unknown transfers past 2^32 − 1"))?;
+        broker.unknown_transfers = held_next(broker.unknown_transfers);
         return state
             .set::<Brokers>(row.clone, Some(broker))
             .map_err(|e| at.invariant(e));
@@ -277,21 +270,14 @@ fn count(
             withdrawn_value: value(U256::ZERO)?,
         },
     };
-    let overflow = || at.state("a Hosting total");
     match row.direction {
         TransferDirection::Deposit => {
-            total.deposited = total
-                .deposited
-                .checked_add(row.amount)
-                .ok_or_else(overflow)?;
-            total.deposited_value = add_value(total.deposited_value, row.value_quote, at)?;
+            total.deposited = held_add(total.deposited, row.amount);
+            total.deposited_value = add_value(total.deposited_value, row.value_quote);
         }
         TransferDirection::Withdrawal => {
-            total.withdrawn = total
-                .withdrawn
-                .checked_add(row.amount)
-                .ok_or_else(overflow)?;
-            total.withdrawn_value = add_value(total.withdrawn_value, row.value_quote, at)?;
+            total.withdrawn = held_add(total.withdrawn, row.amount);
+            total.withdrawn_value = add_value(total.withdrawn_value, row.value_quote);
         }
     }
     state

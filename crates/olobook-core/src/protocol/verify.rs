@@ -4,20 +4,22 @@
 //! facts, never values from the response: chain and sender (1), target (2), value (3), entry (4), parameters (5),
 //! bounds recomputed from calldata (6), recipient (7), approvals (8). A check the SDK cannot make is a refusal, as is a
 //! form these checks do not know. v1 builds and signs no permit entry (`swapWithPermit`, `swapRouteWithPermit`:
-//! [`Refusal::PermitEntry`]; TRANSACTIONS 5, check 8) and no `swapRoute` (TRANSACTIONS 3). Simulation (9) and the
-//! confirmation's state are the SDK's. The facts the SDK reads for itself on its RPC provider are [`Facts`]: the
-//! market's K and current tag (`configOf`), its tokens' addresses (`tokenAddr`), a clone's code and owner, for an amend
-//! the order's side (`orderOf`, or the side bit of `batchOf`), for a ladder the slot's live sub-orders (`batchOf`), and
-//! an older version's tag, proved by its storage: the book keys a version's positions and slots by its whole C (v1-core
-//! `OloSlots.orderSlot`, `batchSlot`), so a C whose `orderWord` or `batchOf` reads non-zero at the position or slot the
-//! main names ([`tag_claim`]) is that version's own. A tag no read proves is refused, and no bound or need comes from a
-//! tag the SDK did not verify. The SDK's own configuration adds the output tokens its caller knows to take a fee on
-//! transfer, empty unless the caller gives them (TRANSACTIONS 5).
+//! [`Refusal::PermitEntry`]; TRANSACTIONS 5, check 8) and no `swapRoute` but one hop with flips (check 5). A swap build
+//! (BACKEND_API 3.7), whose bounds no user confirmed, is not signed: its take's amount of 0 fails check 6. Simulation
+//! (9) and the confirmation's state are the SDK's. The facts the SDK reads for itself on its RPC provider are
+//! [`Facts`]: the market's K and current tag (`configOf`), its tokens' addresses (`tokenAddr`), a clone's code and
+//! owner, for an amend the order's side (`orderOf`, or the side bit of `batchOf`), for a ladder the slot's live
+//! sub-orders (`batchOf`), and an older version's tag, proved by its storage: the book keys a version's positions and
+//! slots by its whole C (v1-core `OloSlots.orderSlot`, `batchSlot`), so a C whose `orderWord` or `batchOf` reads
+//! non-zero at the position or slot the main names ([`tag_claim`]) is that version's own. A tag no read proves is
+//! refused, and no bound or need comes from a tag the SDK did not verify. The SDK's own configuration adds the output
+//! tokens its caller knows to take a fee on transfer, empty unless the caller gives them (TRANSACTIONS 5).
 
 mod account;
 mod approvals;
 mod checks;
 mod claims;
+mod router;
 
 pub use claims::{Probe, tag_claim};
 
@@ -203,7 +205,7 @@ pub enum Refusal {
         /// The bound.
         bound: &'static str,
     },
-    /// Check 7: a recipient other than the user (or 0).
+    /// Check 7: a recipient other than the one the intent names, the user (or 0) without one.
     #[error("recipient")]
     Recipient,
     /// Check 7: an unwrap bit other than the user asked.

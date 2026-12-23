@@ -250,6 +250,85 @@ pub enum RouterCall {
     },
 }
 
+/// A router call that makes one take, read alike whichever of its two forms it has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OneTake<'a> {
+    /// The version's C.
+    pub c: U256,
+    /// The take word.
+    pub take: &'a TakeParams,
+    /// amountIn and amountOut.
+    pub amounts: Amounts,
+    /// The recipient, deadline and unwrap bit.
+    pub dest: Dest,
+    /// The list.
+    pub list: &'a TakeList,
+    /// The hop, when the call is a route: its keep and its flips.
+    pub hop: Option<&'a Hop>,
+}
+
+impl RouterCall {
+    /// amountIn and amountOut.
+    pub fn amounts(&self) -> Amounts {
+        match self {
+            Self::Swap(s) | Self::SwapWithPermit(s, _) => s.amounts,
+            Self::SwapRoute { amounts, .. } | Self::SwapRouteWithPermit { amounts, .. } => *amounts,
+        }
+    }
+
+    /// The call with other amounts, as a caller that writes over the word at [`RouterCall::amounts_offset`] makes it.
+    pub fn with_amounts(mut self, with: Amounts) -> Self {
+        match &mut self {
+            Self::Swap(s) | Self::SwapWithPermit(s, _) => s.amounts = with,
+            Self::SwapRoute { amounts, .. } | Self::SwapRouteWithPermit { amounts, .. } => {
+                *amounts = with;
+            }
+        }
+        self
+    }
+
+    /// Where the amounts word starts in the call's calldata, its selector included (OLO_ROUTER "Interface"; BACKEND_API
+    /// 3.7, "Changing the amounts at run time"): amountOut in its upper 16 bytes, amountIn in its lower 16. It is a
+    /// `swap`'s third argument, behind the C and the take word, and a `swapRoute`'s first.
+    pub fn amounts_offset(&self) -> usize {
+        match self {
+            Self::Swap(_) | Self::SwapWithPermit(..) => 68,
+            Self::SwapRoute { .. } | Self::SwapRouteWithPermit { .. } => 4,
+        }
+    }
+
+    /// The take of a `swap` or of a `swapRoute` of one hop (TRANSACTIONS 2, the router rows' two entries); none for a
+    /// route of more hops, or of none, and for a permit entry.
+    pub fn one_take(&self) -> Option<OneTake<'_>> {
+        match self {
+            Self::Swap(s) => Some(OneTake {
+                c: s.c,
+                take: &s.take,
+                amounts: s.amounts,
+                dest: s.dest,
+                list: &s.list,
+                hop: None,
+            }),
+            Self::SwapRoute {
+                amounts,
+                dest,
+                hops,
+            } => match hops.as_slice() {
+                [hop] => Some(OneTake {
+                    c: hop.c,
+                    take: &hop.take,
+                    amounts: *amounts,
+                    dest: *dest,
+                    list: &hop.list,
+                    hop: Some(hop),
+                }),
+                _ => None,
+            },
+            Self::SwapWithPermit(..) | Self::SwapRouteWithPermit { .. } => None,
+        }
+    }
+}
+
 /// A call to a Broker clone.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BrokerCall {

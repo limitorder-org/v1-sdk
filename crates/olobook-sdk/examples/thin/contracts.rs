@@ -13,7 +13,7 @@
 //! router of its own that names the real book, which is why you compare.
 //!
 //! Environment: `RPC_URL` (required: the chain's JSON-RPC), `OLO_API` (default `https://api.limitorder.org`),
-//! `OLO_CHAIN` (1, 4663 or 8453; default 1).
+//! `OLO_CHAIN` (1, 56, 4663 or 8453; default 1).
 
 #![expect(clippy::print_stdout, reason = "an example prints what it finds")]
 

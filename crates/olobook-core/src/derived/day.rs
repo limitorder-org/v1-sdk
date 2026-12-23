@@ -8,6 +8,7 @@ use crate::derived::error::DerivedError;
 use crate::derived::rational::Rational;
 use crate::derived::usd::{UsdPrices, decimals};
 use crate::derived::window::{DAY_SECS, latest_at_or_before, now, start, takes};
+use crate::protocol::amount::held_add;
 use crate::protocol::error::ArithmeticError;
 use crate::protocol::ids::MarketId;
 use crate::state::DeploymentState;
@@ -19,11 +20,11 @@ use crate::state::types::WindowTake;
 pub struct Day {
     /// The number of takes.
     pub trades: u64,
-    /// `Σ quote`, before the fee, quote wei.
+    /// `Σ quote`, before the fee, quote wei, held at `2^256 − 1`.
     pub volume: U256,
     /// The volume in USD, when every market's quote token has a USD price (4); else none.
     pub volume_usd: Option<Rational>,
-    /// `Σ fee` of the takes, the maker's and the protocol's parts together, quote wei.
+    /// `Σ fee` of the takes, the maker's and the protocol's parts together, quote wei, held at `2^256 − 1`.
     pub fee: U256,
     /// `(last price − ref) / ref`; none when the window has no take.
     pub change: Option<Rational>,
@@ -51,16 +52,10 @@ pub fn day(
             trades = trades
                 .checked_add(1)
                 .ok_or(ArithmeticError { op: "a take count" })?;
-            quote = quote
-                .checked_add(take.quote)
-                .ok_or(ArithmeticError { op: "a 24h volume" })?;
-            fee = fee
-                .checked_add(take.fee)
-                .ok_or(ArithmeticError { op: "24h fees" })?;
+            quote = held_add(quote, take.quote);
+            fee = held_add(fee, take.fee);
         }
-        volume = volume
-            .checked_add(quote)
-            .ok_or(ArithmeticError { op: "a 24h volume" })?;
+        volume = held_add(volume, quote);
         // Σ quote × usd(per whole token) / 10^decimals(quote) = Σ quote × usd(per wei); none without a USD price or
         // with the quote token's decimals unknown (ALGORITHMS.md 4).
         let known = decimals(state, quote_id)?.is_some();

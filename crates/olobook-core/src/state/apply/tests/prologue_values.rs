@@ -265,7 +265,7 @@ fn the_mid_falls_back_to_the_last_price() {
     let m = mid(&chain.state, MarketId(1)).unwrap().unwrap();
     assert_eq!(
         floor_times(U256::from(1_000u32), &m),
-        Ok(U256::from(1_000u32))
+        Ok(Some(U256::from(1_000u32)))
     );
 }
 
@@ -291,6 +291,6 @@ fn a_crossing_order_is_not_a_resting_top() {
     let m = mid(&chain.state, MarketId(1)).unwrap().unwrap();
     assert_eq!(
         floor_times(U256::from(1_000u32), &m),
-        Ok(U256::from(1_000u32))
+        Ok(Some(U256::from(1_000u32)))
     );
 }

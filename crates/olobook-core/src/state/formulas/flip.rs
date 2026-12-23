@@ -97,8 +97,15 @@ fn goes(leg: &PoolOrder, min_eligible: U256) -> bool {
     !leg.unclaimed.is_zero() && (leg.open.is_zero() || leg.unclaimed >= min_eligible)
 }
 
-/// 2^112 − 1, below which FlipStrategy caps what it rests (`_cap`): 64 bits and 48 bits set.
+/// 2^112 − 1, the most an order's amount can be, at which FlipStrategy caps what it rests (`_cap`): 64 bits and 48 bits
+/// set.
 const CAP: U256 = U256::from_limbs([u64::MAX, 0xFFFF_FFFF_FFFF, 0, 0]);
+
+/// The largest bid at `tick` that `quote` escrows (ALGORITHMS.md 7.3 condition 4; `_bidAmount`): one past 256 bits,
+/// `base_within`'s only error at a tick of the grid, counts as 2^112 − 1.
+fn bid_within(quote: U256, tick: Tick) -> U256 {
+    base_within(quote, tick).unwrap_or(CAP)
+}
 
 /// The stored amount of `amount` (`_storedOf`).
 fn stored_of(amount: U256) -> Result<U256, ArithmeticError> {
@@ -157,8 +164,7 @@ fn flip_actions(
         let quote = quote_down(filled(ask), pair.ask_tick)?
             .checked_add(quote_down(o, pair.bid_tick)?)
             .ok_or(op)?;
-        // `_bidAmount`: past 2^256 the amount is past the cap.
-        let amount = base_within(quote, pair.bid_tick).map_or(CAP, |amount| amount.min(CAP));
+        let amount = bid_within(quote, pair.bid_tick).min(CAP);
         let claim = if ask_paid { 0 } else { CLAIM };
         if stored_of(amount)? > o && restable(market, pair.bid_tick, amount)? {
             actions |= claim | if bid_live { AMEND } else { PLACE };
@@ -226,13 +232,13 @@ pub(crate) fn flip_pending(
     };
     let n = if r.is_bid {
         // r bought base: it all goes into the ask.
-        Stored::of(o.checked_add(r.unclaimed).ok_or(op)?)?.amount()?
+        stored_of(o.checked_add(r.unclaimed).ok_or(op)?)?
     } else {
         // r sold base: its proceeds without the maker part, and what O's open escrows, buy the largest bid.
         let quote = quote_down(r.unclaimed, r.tick)?
             .checked_add(quote_down(o, o_tick)?)
             .ok_or(op)?;
-        Stored::of(base_within(quote, o_tick)?)?.amount()?
+        stored_of(bid_within(quote, o_tick))?
     };
     if n <= o || !meets_min_quote(n, o_tick, market.min_quote)? {
         return Ok(None);

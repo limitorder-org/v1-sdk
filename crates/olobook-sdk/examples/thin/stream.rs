@@ -8,8 +8,8 @@
 //! ```
 //!
 //! Environment: `OLO_API` (default `https://api.limitorder.org`; its WebSocket is the same address as `wss://`),
-//! `OLO_CHAIN` (1, 4663 or 8453; default 1), `OLO_MARKET` (a market id; default 1), `OLO_SECONDS` (how long to listen;
-//! default 60).
+//! `OLO_CHAIN` (1, 56, 4663 or 8453; default 1), `OLO_MARKET` (a market id; default 1), `OLO_SECONDS` (how long to
+//! listen; default 60).
 
 #![expect(clippy::print_stdout, reason = "an example prints what it reads")]
 
@@ -91,7 +91,7 @@ pub(crate) async fn run(
                         view.block, level.tick, level.base
                     );
                 }
-                for level in depth.jit_bids.iter().chain(&depth.jit_asks).flatten() {
+                for level in depth.jit_bids.iter().chain(&depth.jit_asks) {
                     println!(
                         "block {}: JIT level at tick {} now {} base wei",
                         view.block, level.tick, level.base
@@ -103,12 +103,13 @@ pub(crate) async fn run(
                 read_at = read_depth(api, market, Some(view.block)).await?;
                 applied = read_at;
             }
-            StreamEvent::Reconnected { close } => {
+            StreamEvent::Reconnected { close, .. } => {
                 println!("reconnected after close {close:?}: read the depth again");
                 read_at = read_depth(api, market, Some(applied)).await?;
                 applied = read_at;
             }
-            StreamEvent::Depth { .. } | StreamEvent::Kline { .. } | StreamEvent::User { .. } => {}
+            // A depth message at or below the depth read, and the topics not subscribed to.
+            _ => {}
         }
     }
     stream.close().await;

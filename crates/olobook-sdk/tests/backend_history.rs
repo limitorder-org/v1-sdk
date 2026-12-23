@@ -39,7 +39,7 @@ fn view() -> Value {
 fn history() -> Value {
     json!({ "view": view(), "asOfBlock": BLOCK, "next": "cursor-2", "rows": [{
         "kind": "fill", "id": "99.3.0.0", "time": 1_699_999_990_000_u64, "tx": format!("0x{:064x}", 7),
-        "marketId": 1, "version": 1, "order": { "kind": "pool", "pos": 1, "slot": null, "index": null },
+        "marketId": 1, "version": 1, "order": { "kind": "pool", "version": 1, "pos": 1, "slot": null, "index": null },
         "side": "BUY", "tick": 26_249_990, "price": "2499.900000000000000000", "base": "100000000000000000",
         "quote": "249990000", "rebate": "12499",
     }] })
@@ -70,7 +70,7 @@ fn rebates() -> Value {
         "rows": [{
             "kind": "claim", "block": 99, "logIndex": 5, "subIndex": 0, "time": 1_699_999_990_000_u64,
             "tx": format!("0x{:064x}", 7), "marketId": 1, "version": 1,
-            "order": { "kind": "pool", "pos": 1, "slot": null, "index": null }, "side": "BUY",
+            "order": { "kind": "pool", "version": 1, "pos": 1, "slot": null, "index": null }, "side": "BUY",
             "tick": 26_249_990, "price": "2499.900000000000000000", "filled": "100000000000000000", "orders": 1,
             "rebate": "12499", "call": null, "savedVsTaking": null,
         }],

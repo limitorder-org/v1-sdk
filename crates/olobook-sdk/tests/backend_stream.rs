@@ -181,20 +181,29 @@ fn wallet() -> Address {
 /// One message of each topic, a rollback, and a stream of a form this version does not know.
 fn messages() -> Vec<Step> {
     let depth = json!({ "stream": "1@depth", "view": view(101), "data": {
-        "bids": [["2499.900000000000000000", 26_249_990, "0"]], "asks": [] } });
+        "bids": [["2499.900000000000000000", 26_249_990, "0"]], "asks": [], "jitBids": [], "jitAsks": [] } });
     let trade = json!({ "stream": "1@trade", "view": view(101), "data": {
-        "id": "101.0.0", "price": null, "tick": 26_249_990, "base": "5", "quote": "12", "time": 101_000,
-        "isBuyerMaker": true, "tx": format!("0x{:064x}", 9) } });
+        "id": "101.0.0", "marketId": 1, "price": null, "tick": 26_249_990, "base": "5", "quote": "12",
+        "time": 101_000, "isBuyerMaker": true, "tx": format!("0x{:064x}", 9), "takerOwner": format!("0x{:040x}", 0xc),
+        "maker": format!("0x{:040x}", 0xd), "makerOwner": format!("0x{:040x}", 0xd), "rebate": "0", "version": 1 } });
     let kline = json!({ "stream": "1@kline_1h", "view": view(101), "data": { "asOfBlock": 100, "kline": [
         1_699_999_200_000_u64, null, null, null, null, "0", 1_700_002_799_999_u64, "0", 0] } });
     let user = json!({ "stream": format!("{:#x}@user", wallet()), "view": view(101),
-                       "data": { "orders": [], "account": null } });
+                       "data": { "orders": [], "account": null, "trades": null, "tradesComplete": false } });
     let rollback = json!({ "rollback": { "toBlock": 100, "toHash": format!("0x{:064x}", 100) }, "view": view(100) });
     let unknown = json!({ "stream": "1@bookTicker", "view": view(101), "data": {} });
     [depth, trade, kline, unknown, user, rollback]
         .into_iter()
         .map(Step::Send)
         .collect()
+}
+
+/// The close a reconnect tells, none for a connection that ended without one; none for any other event.
+fn reconnected(event: &StreamEvent) -> Option<Option<u16>> {
+    match event {
+        StreamEvent::Reconnected { close, .. } => Some(*close),
+        _ => None,
+    }
 }
 
 fn topics() -> [Topic; 4] {
@@ -206,11 +215,11 @@ fn topics() -> [Topic; 4] {
     ]
 }
 
-/// Spec: BACKEND_API 6 (a stream's message `{ stream, view, data }`: `@depth`'s `{ bids, asks }`, `@trade`'s a row of
-/// `trades`, `@kline_<interval>`'s `{ asOfBlock, kline }`, `@user`'s `{ orders, account }`, each null when unread; a
-/// rollback `{ rollback: { toBlock, toHash }, view }`; streams named with their address lowercase), 1.1 (a form this
-/// version does not know is skipped; a backend that predates the fields `v1` added later leaves them out, read as
-/// none)
+/// Spec: BACKEND_API 6 (a stream's message `{ stream, view, data }`: `@depth`'s `{ bids, asks, jitBids, jitAsks }`,
+/// `@trade`'s a row of `trades`, `@kline_<interval>`'s `{ asOfBlock, kline }`, `@user`'s `{ orders, account, trades,
+/// tradesComplete }`, the first three each null when unread; a rollback `{ rollback: { toBlock, toHash }, view }`;
+/// streams named with their address lowercase), 1.1 (a client accepts a value it does not know: a stream of a form this
+/// version does not know is skipped)
 #[tokio::test]
 async fn every_topics_message_reads_into_its_event() {
     let mut script = vec![Step::Reply];
@@ -234,9 +243,9 @@ async fn every_topics_message_reads_into_its_event() {
         events.push(stream.next().await.unwrap());
     }
     assert!(
-        matches!(&events[0], StreamEvent::Depth { market, crossing: false, view, depth }
+        matches!(&events[0], StreamEvent::Depth { market, crossing: false, view, depth, .. }
         if *market == MARKET && view.block == 101 && depth.bids[0].tick == Tick(26_249_990)
-            && depth.jit_bids.is_none())
+            && depth.jit_bids.is_empty())
     );
     assert!(matches!(&events[1], StreamEvent::Trade { trade, .. } if trade.is_buyer_maker));
     assert!(
@@ -346,7 +355,7 @@ async fn each_close_reconnects_subscribes_again_and_says_so_once() {
             stream.next().await.unwrap(),
             StreamEvent::Trade { .. }
         ));
-        let StreamEvent::Reconnected { close } = stream.next().await.unwrap() else {
+        let StreamEvent::Reconnected { close, .. } = stream.next().await.unwrap() else {
             panic!("no reconnect")
         };
         closes.push(close);
@@ -461,7 +470,7 @@ async fn a_silent_connection_is_opened_again_after_idle() {
     })
     .await;
     let (first, second) = finished("the reconnect and the trade after it", next).await;
-    assert_eq!(first, StreamEvent::Reconnected { close: None });
+    assert_eq!(reconnected(&first), Some(None));
     assert!(matches!(second, StreamEvent::Trade { .. }));
 }
 
@@ -501,10 +510,8 @@ async fn reconnects_that_fail_wait_longer_each_time() {
         tokio::time::advance(TICK * 2).await;
         until("the next reconnect", || connections(&server) == made).await;
     }
-    assert_eq!(
-        finished("the last reconnect", next).await,
-        StreamEvent::Reconnected { close: Some(1013) }
-    );
+    let last = finished("the last reconnect", next).await;
+    assert_eq!(reconnected(&last), Some(Some(1013)));
 }
 
 /// Spec: BACKEND_API 6 ("Closes": a task closes with 1013 a connection that fell behind its messages, holding a bounded
@@ -528,10 +535,8 @@ async fn a_client_holding_too_many_messages_reconnects() {
             StreamEvent::Trade { .. }
         ));
     }
-    assert_eq!(
-        stream.next().await.unwrap(),
-        StreamEvent::Reconnected { close: Some(1013) }
-    );
+    let dropped = stream.next().await.unwrap();
+    assert_eq!(reconnected(&dropped), Some(Some(1013)));
     assert!(matches!(
         stream.next().await.unwrap(),
         StreamEvent::Trade { .. }

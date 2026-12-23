@@ -27,14 +27,15 @@ fn row(kind: &str, id: &str, market: Value, fields: Value) -> Value {
 
 /// A pool order at position 5, a bid at tick 4,200 with no price (an unknown token's decimals, 1.2).
 fn pool_bid() -> Value {
-    json!({ "order": { "kind": "pool", "pos": 5, "slot": null, "index": null }, "side": "BUY", "tick": 4_200,
-            "price": null })
+    json!({ "order": { "kind": "pool", "version": 2, "pos": 5, "slot": null, "index": null }, "side": "BUY",
+            "tick": 4_200, "price": null })
 }
 
 fn pool_bid_read() -> HistoryOrder {
     HistoryOrder {
-        order: FilledOrder {
+        order: OrderName {
             kind: OrderKind::Pool,
+            version: VersionNo(2),
             pos: Some(Pos(5)),
             slot: None,
             index: None,
@@ -92,8 +93,8 @@ fn rows() -> Vec<Value> {
             json!(null),
             json!({ "swap": {
                 "sender": format!("0x{:040x}", 0xc), "flowsKnown": true, "tokenIn": format!("0x{:040x}", 0xbb),
-                "amountIn": "420", "payer": format!("0x{:040x}", 0xc), "nativeIn": false, "tokenOut": null,
-                "amountOut": null, "recipient": null, "nativeOut": null, "takes": [take()],
+                "amountIn": "420", "payer": format!("0x{:040x}", 0xc), "tokenOut": format!("0x{}", "ee".repeat(20)),
+                "amountOut": "1000", "recipient": null, "takes": [take()],
             } }),
         ),
         row("flip", "589.4.0.0", json!(4), flip),
@@ -101,7 +102,8 @@ fn rows() -> Vec<Value> {
             "batch_settle",
             "589.3.0.0",
             json!(4),
-            json!({ "slot": 7, "orders": 2, "base": "100", "quote": null, "fee": "5", "rebate": "2" }),
+            json!({ "order": { "kind": "slot", "version": 2, "pos": null, "slot": 7, "index": null }, "orders": 2,
+                    "base": "100", "quote": null, "fee": "5", "rebate": "2" }),
         ),
         row(
             "pair_cancelled",
@@ -196,11 +198,12 @@ fn history_reads_its_orders_fills_claims_cancels_and_market_orders() {
     );
 }
 
-/// Spec: BACKEND_API 4.4 (`swap`: `{ sender, flowsKnown, tokenIn, amountIn, payer, nativeIn, tokenOut, amountOut,
-/// recipient, nativeOut, takes }`, each side's fields null when not determined, each take as `myTrades` writes one;
-/// `flip`: the leg's `order`, `side`, `tick` and `price`, `orderListId`, `fromVersion`, `quantity`, `legQty`,
-/// `roundTrip`; `batch_settle`: `slot`, `orders`, `base`, `quote`, `fee`, `rebate`; the `pair_*` kinds: `orderListId`,
-/// `clone`, `pairId`, `bidTick`, `bidPrice`, `askTick`, `askPrice`, `bidQty`, `askQty`)
+/// Spec: BACKEND_API 4.4 (`swap`: `{ sender, flowsKnown, tokenIn, amountIn, payer, tokenOut, amountOut, recipient,
+/// takes }`, each side's fields null when not determined, each take as `myTrades` writes one; a side in native ETH has
+/// the native token's address, 1.2, and no `payer` or `recipient`; `flip`: the leg's `order`, `side`, `tick` and
+/// `price`, `orderListId`, `fromVersion`, `quantity`, `legQty`, `roundTrip`; `batch_settle`: `order`, its slot (`kind`
+/// `slot`), `orders`, `base`, `quote`, `fee`, `rebate`; the `pair_*` kinds: `orderListId`, `clone`, `pairId`,
+/// `bidTick`, `bidPrice`, `askTick`, `askPrice`, `bidQty`, `askQty`)
 #[test]
 fn history_reads_its_swaps_flips_batch_settles_and_pairs_changes() {
     let clone = address!("00000000000000000000000000000000000000c1");
@@ -210,15 +213,13 @@ fn history_reads_its_swaps_flips_batch_settles_and_pairs_changes() {
         [
             HistoryEvent::Swap(Swap {
                 sender: Address::with_last_byte(0xc),
-                flows_known: Some(true),
+                flows_known: true,
                 token_in: Some(Address::with_last_byte(0xbb)),
                 amount_in: Some(U256::from(420u16)),
                 payer: Some(Address::with_last_byte(0xc)),
-                native_in: Some(false),
-                token_out: None,
-                amount_out: None,
+                token_out: Some(Address::repeat_byte(0xee)),
+                amount_out: Some(U256::from(1000u16)),
                 recipient: None,
-                native_out: None,
                 takes: vec![take_read()],
             }),
             HistoryEvent::Flip(Flip {
@@ -230,7 +231,13 @@ fn history_reads_its_swaps_flips_batch_settles_and_pairs_changes() {
                 round_trip: true,
             }),
             HistoryEvent::BatchSettle(BatchSettle {
-                slot: Slot(7),
+                order: OrderName {
+                    kind: OrderKind::Slot,
+                    version: VersionNo(2),
+                    pos: None,
+                    slot: Some(Slot(7)),
+                    index: None,
+                },
                 orders: 2,
                 base: Some(U256::from(100u8)),
                 quote: None,
@@ -256,7 +263,8 @@ fn history_reads_its_swaps_flips_batch_settles_and_pairs_changes() {
 }
 
 /// Spec: BACKEND_API 4.4 (the four `pair_*` kinds: a Flip to Make pair hosted, amended or relocated in its version,
-/// moved to a newer version, or cancelled), 1.1 (`v1` only grows: a kind this version does not know is read as sent)
+/// moved to a newer version, or cancelled), 1.1 (a client accepts a value it does not know: such a kind is read as
+/// sent)
 #[test]
 fn a_pairs_changes_and_an_unknown_kind_read_by_their_kind() {
     let cancelled = rows()[7].clone();
@@ -290,11 +298,13 @@ fn a_history_row_without_a_field_is_refused_by_its_name() {
     refused_without(&rows[0], "rebate", HistoryRow::read);
     refused_without(&rows[2], "quote", HistoryRow::read);
     refused_without(&rows[3], "take", HistoryRow::read);
-    refused_without(&rows[4]["swap"], "nativeOut", |v| {
-        HistoryRow::read(&row("swap", "1.0.0.0", json!(null), json!({ "swap": v })))
-    });
+    for field in rows[4]["swap"].as_object().unwrap().keys() {
+        refused_without(&rows[4]["swap"], field, |v| {
+            HistoryRow::read(&row("swap", "1.0.0.0", json!(null), json!({ "swap": v })))
+        });
+    }
     refused_without(&rows[5], "legQty", HistoryRow::read);
-    refused_without(&rows[6], "slot", HistoryRow::read);
+    refused_without(&rows[6], "order", HistoryRow::read);
     refused_without(&rows[7], "askQty", HistoryRow::read);
     let mut fee = rows[3].clone();
     fee["fee"] = json!(null);
@@ -358,10 +368,10 @@ fn the_history_kinds_and_scopes_are_named_as_the_api_names_them() {
 /// A pair's leg: an order of 4.3 with its `storedQty`.
 fn leg(side: &str, tick: u32, stored: Value) -> Value {
     json!({
-        "orderId": "5", "marketId": 4, "version": 2, "kind": "pool", "pos": 5, "slot": null, "index": null,
+        "orderId": format!("0x{:064x}", 5), "marketId": 4, "version": 2, "kind": "pool", "pos": 5, "slot": null, "index": null,
         "side": side, "type": "LIMIT", "timeInForce": "GTC", "price": null, "tick": tick,
         "origQty": "130", "executedQty": "30", "status": "PARTIALLY_FILLED", "claimable": "30",
-        "time": 1_699_000_000_000_u64, "updateTime": 1_699_000_000_000_u64, "tx": format!("0x{:064x}", 8),
+        "time": 1_699_000_000_000_u64, "closedTime": null, "tx": format!("0x{:064x}", 8),
         "maker": format!("0x{:040x}", 0xc1), "flipPending": true, "orderListId": format!("0x{:040x}:7", 0xc1),
         "storedQty": stored,
     })
@@ -418,8 +428,8 @@ fn open_order_lists_read_each_pair_with_its_legs_and_pending_flips() {
             .map(|l| (l.order.side, l.order.flip_pending, l.stored_qty))
             .collect::<Vec<_>>(),
         [
-            (Side::Buy, Some(true), Some(U256::from(160u8))),
-            (Side::Sell, Some(true), None)
+            (Side::Buy, true, Some(U256::from(160u8))),
+            (Side::Sell, true, None)
         ]
     );
     assert_eq!(

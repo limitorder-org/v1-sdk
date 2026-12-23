@@ -78,7 +78,7 @@ mod found {
         fields.as_object().cloned().unwrap_or_default()
     }
 
-    /// A backend client of the mock, its `/v1/info` adding `fields` to the chain.
+    /// A backend client of the mock, its `/v1/info` giving the chain `fields`.
     async fn backend(fields: serde_json::Map<String, Value>) -> BackendSource {
         let mock = Arc::new(Backend::default());
         *mock.chain.lock().unwrap() = fields;
@@ -102,15 +102,10 @@ mod found {
         contracts(&rpc, WETH, book(), book()).await;
         let api = backend(listed()).await;
         let found = api.discover_contracts(&rpc).await.unwrap();
+        assert_eq!((found.chain_id, found.book), (CHAIN, book()));
         assert_eq!(
-            found,
-            DiscoveredContracts {
-                chain_id: CHAIN,
-                book: book(),
-                router: Some(ROUTER),
-                broker_factory: Some(FACTORY),
-                weth: Some((WETH, TokenId(3))),
-            }
+            (found.router, found.broker_factory, found.weth),
+            (Some(ROUTER), Some(FACTORY), Some((WETH, TokenId(3))))
         );
         let printed = super::thin_contracts::run(&api, &rpc).await.unwrap();
         let lines: Vec<&str> = printed.lines().skip(1).collect();
@@ -125,8 +120,8 @@ mod found {
         );
     }
 
-    /// Spec: BACKEND_API 1.1 (a backend that lists no contracts: `v1` grows, and the fields are null until the chain is
-    /// loaded, or where the deployment has none): what is not listed is not found; the book is, checked
+    /// Spec: BACKEND_API 1.1 (each contract null until the chain's state is loaded, or where the deployment has none):
+    /// what is not listed is not found; the book is, checked
     #[tokio::test]
     async fn a_backend_that_lists_no_contracts_gives_the_book_alone() {
         let Some((_node, rpc)) = node() else { return };

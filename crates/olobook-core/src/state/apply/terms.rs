@@ -130,9 +130,5 @@ impl Terms {
 
 /// `attr(a)` (EVENTS.md 1.4): a registered clone's owner, else `a`.
 pub(crate) fn attr(state: &DeploymentState, a: Address) -> Address {
-    state
-        .book()
-        .brokers()
-        .find(|(clone, _)| **clone == a)
-        .map_or(a, |(_, broker)| broker.owner)
+    state.book().broker(a).map_or(a, |broker| broker.owner)
 }

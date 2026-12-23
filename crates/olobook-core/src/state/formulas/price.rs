@@ -26,13 +26,15 @@ pub(crate) fn big(value: U256) -> BigUint {
     BigUint::from_bytes_be(&value.to_be_bytes::<32>())
 }
 
+/// An unbounded integer as a 256-bit amount; none when it does not fit.
+pub(crate) fn fits(value: &BigUint) -> Option<U256> {
+    let bytes = value.to_bytes_be();
+    (bytes.len() <= 32).then(|| U256::from_be_slice(&bytes))
+}
+
 /// An unbounded integer that must fit 256 bits.
 pub(crate) fn narrow(value: &BigUint, op: &'static str) -> Result<U256, ArithmeticError> {
-    let bytes = value.to_bytes_be();
-    if bytes.len() > 32 {
-        return Err(ArithmeticError { op });
-    }
-    Ok(U256::from_be_slice(&bytes))
+    fits(value).ok_or(ArithmeticError { op })
 }
 
 /// `10^exp`.
@@ -69,12 +71,16 @@ pub(crate) fn average(a: Tick, b: Tick) -> Result<Ratio, ArithmeticError> {
     })
 }
 
-/// `floor(amount × r)`, which must fit 256 bits.
-pub(crate) fn floor_times(amount: U256, r: &Ratio) -> Result<U256, ArithmeticError> {
+/// `floor(amount × r)`, unbounded.
+pub(crate) fn floor_of(amount: &BigUint, r: &Ratio) -> Result<BigUint, ArithmeticError> {
     let op = "floor(amount × price)";
-    let product = mul(&big(amount), &r.num, op)?;
-    let floor = product.checked_div(&r.den).ok_or(ArithmeticError { op })?;
-    narrow(&floor, op)
+    let product = mul(amount, &r.num, op)?;
+    product.checked_div(&r.den).ok_or(ArithmeticError { op })
+}
+
+/// `floor(amount × r)`; none when it does not fit 256 bits (ALGORITHMS.md 11.2).
+pub(crate) fn floor_times(amount: U256, r: &Ratio) -> Result<Option<U256>, ArithmeticError> {
+    Ok(fits(&floor_of(&big(amount), r)?))
 }
 
 /// A market's best resting bid and ask over every version (ALGORITHMS.md 2; STATE.md 5.2).

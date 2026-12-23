@@ -3,8 +3,9 @@
 //! that the builder (`engine::build`) and the checks before signing (`verify`) both run, each on its own call: the
 //! builder on the call it built, the checks on the call they decoded, neither taking the other's word.
 //!
-//! - [`reads`]: which bounds a request requires, takes when given, or does not read, by its row (BACKEND_API 3.1). It is
-//!   the one place that sorts requests for their bounds.
+//! - [`reads`]: which bounds a request requires, takes when given, or does not read, by its row (BACKEND_API 3.1), and
+//!   whether it reads a `recipient`, a `maxFlips`, a `nativeIn`, a `nativeOut`, a `version` and a `release` the user
+//!   names. It is the one place that sorts requests for them.
 //! - [`enforced`]: what the chain holds of one main call, from its own parameters and the one fact a caller supplies,
 //!   an amended order's side. What it can spend is kept per token, the wallet's and the book account's alike.
 //! - [`compare`]: every confirmed bound against those. A bound the request requires and the user did not confirm is
@@ -12,7 +13,7 @@
 //!   to the unit, is exceeded.
 //!
 //! `version` is no bound here: it names the version a take fills, held by the market word's tag (TRANSACTIONS 5, check
-//! 5).
+//! 5), and a request that never takes is refused with one.
 
 mod held;
 
@@ -29,7 +30,7 @@ use crate::protocol::intent::{Action, ConfirmedBounds, Fixed, Funding, Illegal, 
 /// How a request reads one bound (TRANSACTIONS 1's table).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Read {
-    /// A build without it is a preview; the checks before signing do not sign.
+    /// A build without it is refused; the checks before signing do not sign.
     Required,
     /// Held when given.
     Optional,
@@ -52,9 +53,30 @@ pub(crate) struct Reads {
     pub(crate) rounding: Option<Fixed>,
 }
 
-/// The bounds `intent`'s request reads: TRANSACTIONS 1's table, row by row of BACKEND_API 3.1.
-pub(crate) fn reads(intent: &Intent) -> Result<Reads, Illegal> {
+/// The bounds `intent`'s request reads: TRANSACTIONS 1's table, row by row of BACKEND_API 3.1. What the user names and
+/// the request never reads is refused by its name: a `recipient`, a `maxFlips` or native ETH in or out on any but a
+/// router row; a `version` among the `confirmed` bounds of a request that never takes, a LIMIT_MAKER too, where a LIMIT
+/// GTC may have one whether or not it crosses, which only the view tells; and, without a clone, a `release` on any but a
+/// cancel or a claim (through one, `Intent::clone_settlement` holds it to the clone's entry).
+pub(crate) fn reads(intent: &Intent, confirmed: &ConfirmedBounds) -> Result<Reads, Illegal> {
     use Read::{Optional, Required, Unread};
+    let row = intent.row()?;
+    let routed = matches!(row, Row::RouterSwap { .. });
+    let takes = routed || matches!(row, Row::BookTake { .. } | Row::LimitGtc);
+    let unread = [
+        ("recipient", !routed && intent.recipient.is_some()),
+        ("maxFlips", !routed && intent.max_flips.is_some()),
+        ("nativeIn", !routed && intent.native_in),
+        ("nativeOut", !routed && intent.native_out),
+        ("version", !takes && confirmed.version.is_some()),
+        (
+            "release",
+            row != Row::Settle && intent.via.is_none() && intent.release.is_some(),
+        ),
+    ];
+    if let Some((parameter, _)) = unread.into_iter().find(|(_, named)| *named) {
+        return Err(Illegal { parameter });
+    }
     let none = Reads {
         limit_tick: Unread,
         max_in: Unread,
@@ -62,7 +84,7 @@ pub(crate) fn reads(intent: &Intent) -> Result<Reads, Illegal> {
         deadline: Unread,
         rounding: None,
     };
-    Ok(match (intent.row()?, intent.action) {
+    Ok(match (row, intent.action) {
         (Row::RouterSwap { .. }, Action::Order { side, amount, .. }) => Reads {
             limit_tick: Required,
             max_in: Required,

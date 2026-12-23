@@ -8,6 +8,8 @@ mod batch_states;
 mod bytes;
 mod chain_reads;
 mod crossing;
+mod derived_amounts;
+mod derived_totals;
 mod epilogue_rules;
 mod goldens;
 mod hosting;
@@ -39,6 +41,7 @@ mod transfer_candidates;
 mod transfer_pulls;
 mod transfer_zero;
 mod undo;
+mod warm_ranges;
 
 use alloy_primitives::{Address, B256, U256, keccak256};
 use proptest::prelude::*;

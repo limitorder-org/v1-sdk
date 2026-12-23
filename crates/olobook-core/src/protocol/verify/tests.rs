@@ -6,6 +6,7 @@ mod account;
 mod bounds;
 mod ladder;
 mod maker;
+mod route;
 mod swap;
 mod versions;
 
@@ -17,8 +18,8 @@ use crate::protocol::ids::{Pos, Tick, VersionNo};
 use crate::protocol::intent::{
     Action, Amount, ApprovalMode, Funding, OrderType, Side, TimeInForce,
 };
-use crate::protocol::params::{TakeParams, config_of, mode};
-use crate::protocol::router_words::{Amounts, Dest};
+use crate::protocol::params::{TakeParams, config_of, hop, mode};
+use crate::protocol::router_words::{Amounts, Dest, Flip, Hop};
 use crate::protocol::take_list::{PoolEntry, TakeList};
 
 const USER: Address = Address::repeat_byte(0xaa);
@@ -89,7 +90,9 @@ fn intent(action: Action, funding: Funding) -> Intent {
         release: None,
         approval: ApprovalMode::Exact,
         native_in: false,
-        unwrap_out: false,
+        native_out: false,
+        recipient: None,
+        max_flips: None,
     }
 }
 

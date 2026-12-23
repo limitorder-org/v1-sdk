@@ -29,7 +29,9 @@ fn intent(approval: ApprovalMode) -> Intent {
         release: None,
         approval,
         native_in: false,
-        unwrap_out: false,
+        native_out: false,
+        recipient: None,
+        max_flips: None,
     }
 }
 

@@ -4,8 +4,10 @@
 use alloy_primitives::Address;
 
 use super::*;
-use crate::protocol::ids::{MarketId, Pos, Tick, VersionNo};
-use crate::protocol::intent::{Amount, ApprovalMode, OrderRef, OrderType, Side, TimeInForce};
+use crate::protocol::ids::{MarketId, Pos, Slot, Tick, VersionNo};
+use crate::protocol::intent::{
+    Amount, ApprovalMode, OrderRef, OrderType, Release, Side, TimeInForce,
+};
 use alloy_primitives::U256;
 
 fn u(v: u64) -> U256 {
@@ -23,7 +25,9 @@ fn intent(action: Action, funding: Funding) -> Intent {
         release: None,
         approval: ApprovalMode::Exact,
         native_in: false,
-        unwrap_out: false,
+        native_out: false,
+        recipient: None,
+        max_flips: None,
     }
 }
 
@@ -46,7 +50,7 @@ fn each_request_reads_its_row_of_the_table() {
     let quantity = Amount::Quantity(u(10));
     let buy = order(Side::Buy, OrderType::Market, None, quantity);
     let row = |action, funding| {
-        let r = reads(&intent(action, funding)).unwrap();
+        let r = reads(&intent(action, funding), &ConfirmedBounds::default()).unwrap();
         (r.limit_tick, r.max_in, r.min_out, r.deadline, r.rounding)
     };
     assert_eq!(
@@ -113,6 +117,157 @@ fn each_request_reads_its_row_of_the_table() {
             row(none, Funding::Wallet),
             (Unread, Unread, Unread, Unread, None)
         );
+    }
+}
+
+const POOL: OrderRef = OrderRef::Pool {
+    version: VersionNo(1),
+    pos: Pos(7),
+};
+
+/// A LIMIT order that rests, or one that may take.
+fn limit(order_type: OrderType) -> Action {
+    let tif = (order_type == OrderType::Limit).then_some(TimeInForce::Gtc);
+    order(Side::Buy, order_type, tif, Amount::Quantity(u(10)))
+}
+
+/// A request of each kind that never takes, but a cancel and a claim.
+fn never_takes() -> [Action; 5] {
+    let (token, amount) = (Address::repeat_byte(0x01), u(1));
+    [
+        limit(OrderType::LimitMaker),
+        Action::Amend {
+            order: POOL,
+            new_tick: Tick(9),
+            new_quantity: u(1),
+        },
+        Action::Ladder {
+            slot: Slot(1),
+            orders: [None; 4],
+            mask: None,
+        },
+        Action::Deposit { token, amount },
+        Action::Withdraw { token, amount },
+    ]
+}
+
+const SETTLES: [Action; 2] = [
+    Action::Cancel { order: POOL },
+    Action::Claim { order: POOL },
+];
+
+/// The parameter `intent` is refused for under `version`, if any.
+fn refused_for(intent: &Intent, version: Option<VersionNo>) -> Option<&'static str> {
+    let bounds = ConfirmedBounds {
+        version,
+        ..ConfirmedBounds::default()
+    };
+    reads(intent, &bounds).err().map(|e| e.parameter)
+}
+
+/// Spec: TRANSACTIONS 1 (`recipient` and `maxFlips` are read by the router rows and refused on any other request, `-1100`
+/// naming the one given); BACKEND_API 3.6 (`recipient`, `maxFlips`, `nativeIn` and `nativeOut` on the router rows only)
+#[test]
+fn what_a_router_take_reads_no_other_request_does() {
+    let sale = order(
+        Side::Sell,
+        OrderType::Limit,
+        Some(TimeInForce::Ioc),
+        Amount::Quantity(u(10)),
+    );
+    let each = |i: Intent| {
+        let friend = Some(Address::repeat_byte(0x55));
+        [
+            (
+                Intent {
+                    recipient: friend,
+                    ..i
+                },
+                "recipient",
+            ),
+            // 0 flips is a limit named too.
+            (
+                Intent {
+                    max_flips: Some(0),
+                    ..i
+                },
+                "maxFlips",
+            ),
+            (
+                Intent {
+                    native_in: true,
+                    ..i
+                },
+                "nativeIn",
+            ),
+            (
+                Intent {
+                    native_out: true,
+                    ..i
+                },
+                "nativeOut",
+            ),
+        ]
+    };
+    for (given, name) in each(intent(sale, Funding::Wallet)) {
+        assert_eq!(refused_for(&given, None), None, "{name}");
+    }
+    let others = never_takes().into_iter().chain(SETTLES);
+    let others = others.chain([limit(OrderType::Limit)]);
+    let book_take = (sale, Funding::BookThenWallet);
+    for (action, funding) in others.map(|a| (a, Funding::Wallet)).chain([book_take]) {
+        let plain = intent(action, funding);
+        assert_eq!(refused_for(&plain, None), None, "{action:?}");
+        for (given, name) in each(plain) {
+            assert_eq!(refused_for(&given, None), Some(name), "{action:?}");
+        }
+    }
+}
+
+/// Spec: BACKEND_API 3.6 (`release` is a cancel's and a claim's: where what it frees goes); TRANSACTIONS 1 (what a
+/// request does not read is refused by its name, never passed over)
+#[test]
+fn a_release_is_read_by_a_cancel_and_a_claim_alone() {
+    let market = order(Side::Buy, OrderType::Market, None, Amount::Quantity(u(10)));
+    let others = never_takes().map(|a| (a, Funding::Wallet));
+    let takes = [
+        (market, Funding::Wallet),
+        (market, Funding::BookOnly),
+        (limit(OrderType::Limit), Funding::Wallet),
+    ];
+    for release in [Release::Book, Release::Wallet] {
+        let given = |action, funding| Intent {
+            release: Some(release),
+            ..intent(action, funding)
+        };
+        for (action, funding) in others.into_iter().chain(takes) {
+            let refused = refused_for(&given(action, funding), None);
+            assert_eq!(refused, Some("release"), "{action:?}");
+        }
+        for action in SETTLES {
+            assert_eq!(refused_for(&given(action, Funding::Wallet), None), None);
+        }
+    }
+}
+
+/// Spec: TRANSACTIONS 1 (`version` names the version a take fills: every take and a LIMIT GTC, which may cross, take
+/// one; any other request never takes, and is refused with one, `-1100`, `version`, a LIMIT_MAKER too); BACKEND_API 3.6
+/// (a LIMIT_MAKER refused with one)
+#[test]
+fn a_version_is_read_by_the_requests_that_can_take() {
+    let market = order(Side::Buy, OrderType::Market, None, Amount::Quantity(u(10)));
+    let one = Some(VersionNo(1));
+    for (action, funding) in [
+        (market, Funding::Wallet),
+        (market, Funding::BookOnly),
+        (limit(OrderType::Limit), Funding::Wallet),
+    ] {
+        assert_eq!(refused_for(&intent(action, funding), one), None);
+    }
+    for action in never_takes().into_iter().chain(SETTLES) {
+        let i = intent(action, Funding::Wallet);
+        assert_eq!(refused_for(&i, one), Some("version"), "{action:?}");
+        assert_eq!(refused_for(&i, None), None, "{action:?}");
     }
 }
 

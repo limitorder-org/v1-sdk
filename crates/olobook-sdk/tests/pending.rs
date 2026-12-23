@@ -6,9 +6,12 @@
 
 use alloy_primitives::{Address, B256, U256};
 use olobook_conformance::{blocks, meta};
+use olobook_core::protocol::calls::{Call, RouterCall};
 use olobook_core::protocol::events::{BookEvent, RawLog, decode_book};
-use olobook_core::protocol::ids::{MarketId, Pos, TokenId, VersionNo};
+use olobook_core::protocol::ids::{MarketId, Pos, Tick, TokenId, VersionNo};
 use olobook_core::protocol::intent::{Action, ApprovalMode, Funding, Intent, OrderRef};
+use olobook_core::protocol::params::{Tag, TakeParams};
+use olobook_core::protocol::router_words::{Amounts, Dest, Flip, Hop};
 use olobook_core::protocol::take_list::{PoolEntry, TakeList};
 use olobook_core::protocol::topics;
 use olobook_core::protocol::verify::TxKind;
@@ -74,7 +77,9 @@ fn sent(from: Address, entry: Entry) -> PendingTx {
         release: None,
         approval: ApprovalMode::Exact,
         native_in: false,
-        unwrap_out: false,
+        native_out: false,
+        recipient: None,
+        max_flips: None,
     };
     PendingTx {
         hash: B256::ZERO,
@@ -95,8 +100,16 @@ fn one_entry_list(pos: u32, tick: u32) -> TakeList {
     .unwrap()
 }
 
+/// What is read of an order that rests: its market, version and position, its tick, its side and its amount.
+type Rest = (MarketId, VersionNo, Pos, Tick, bool, U256);
+
+fn read_of(o: Order) -> Rest {
+    let id = o.id;
+    (id.market, id.version, id.pos, o.tick, o.is_bid, o.amount)
+}
+
 /// A takeThenRest of devnet-full that filled and rested: its taker, its logs, its Take's base and its rest.
-fn a_rest_that_rested() -> (Address, Vec<RawLog>, U256, Order) {
+fn a_rest_that_rested() -> (Address, Vec<RawLog>, U256, Rest) {
     let tx = first_tx(|tx| {
         tx.iter().any(|(_, e)| match e {
             BookEvent::Take(t) => tx
@@ -120,16 +133,14 @@ fn a_rest_that_rested() -> (Address, Vec<RawLog>, U256, Order) {
         })
         .unwrap();
     let logs = tx.into_iter().map(|(l, _)| l).collect();
-    let order = Order {
-        id: olobook_sdk::pending::OrderId {
-            market: rest.market_id,
-            version: rest.version,
-            pos: rest.pos,
-        },
-        tick: rest.tick,
-        is_bid: rest.is_bid,
-        amount: rest.amount,
-    };
+    let order = (
+        rest.market_id,
+        rest.version,
+        rest.pos,
+        rest.tick,
+        rest.is_bid,
+        rest.amount,
+    );
     (taker, logs, base, order)
 }
 
@@ -150,7 +161,8 @@ fn a_take_then_rests_result() {
     let Outcome::PartiallyFilled { fills, rest: got } = rested else {
         panic!("partially filled: {rested:?}")
     };
-    assert_eq!((fills.len(), fills[0].base, got), (1, base, rest));
+    assert_eq!((fills.len(), fills[0].base), (1, base));
+    assert_eq!(read_of(got), rest);
     let placed = |l: &RawLog| matches!(decode_book(l), Ok(BookEvent::Placed(_)));
     let only_take: Vec<RawLog> = logs.iter().filter(|l| !placed(l)).cloned().collect();
     let filled = outcome(
@@ -175,7 +187,10 @@ fn a_take_then_rests_result() {
     assert_eq!(nothing, Outcome::Expired { fills: vec![] });
     let only_rest: Vec<RawLog> = logs.iter().filter(|l| placed(l)).cloned().collect();
     let new = outcome(&sent(taker, entry(base)), book, ROUTER, &receipt(only_rest));
-    assert_eq!(new, Outcome::New { order: rest });
+    let Outcome::New { order } = new else {
+        panic!("new: {new:?}")
+    };
+    assert_eq!(read_of(order), rest);
 }
 
 /// Spec: BACKEND_API 4.2 ("The SDK parses its own receipt with the user's logs of that transaction": another actor's
@@ -315,6 +330,66 @@ fn a_quote_take_without_fok_is_filled_where_its_next_unit_would_pass_the_budget(
         read(quote_take(1_111_000, one_entry_list(2, ask))),
         Outcome::UnknownResult
     );
+}
+
+/// A router `swapRoute` of `hops` hops on market 1's version 1, each a buy of `amount` base from position 1 that runs
+/// one flip first, IOC (TRANSACTIONS 2's router row; OLO_ROUTER).
+fn route(hops: usize, amount: u64) -> Call {
+    let hop = Hop {
+        // OLO_INDEXING 1.1: marketId 1 << 224, version 1 << 208; the rest of the word is no part of a result.
+        c: (U256::from(1u8) << 224) | (U256::from(1u8) << 208),
+        take: TakeParams {
+            buy_base: true,
+            amount: U256::from(amount),
+            mode: 0,
+            max_left: U256::ZERO,
+            router: 0,
+            tag: Tag::default(),
+        },
+        keep: U256::ZERO,
+        list: one_entry_list(1, 34_334_567),
+        flips: vec![Flip {
+            strategy: Address::repeat_byte(0xf0),
+            pair_id: 1,
+            rest_pos: Pos(0),
+            probes: 0,
+            entry: 0,
+            version_tag: 0,
+        }],
+    };
+    Call::Router(RouterCall::SwapRoute {
+        amounts: Amounts {
+            amount_in: U256::from(2_700_000u32),
+            amount_out: U256::from(1u8),
+        },
+        dest: Dest {
+            recipient: Address::ZERO,
+            deadline: 0,
+            unwrap: false,
+        },
+        hops: vec![hop; hops],
+    })
+}
+
+/// Spec: BACKEND_API 4.2 (router `swapRoute` of one hop, a take that carries flips (3.3): FILLED when the amount is
+/// filled to its unit, else EXPIRED, with the fills, as a `swap`'s); OLO_ROUTER (the router is the Take's taker)
+#[test]
+fn a_one_hop_routes_result_is_its_takes() {
+    let book = Address::repeat_byte(0xb0);
+    let user = Address::repeat_byte(0xaa);
+    let r = receipt(vec![recipe_take(book, ROUTER)]);
+    let read = |call: &Call| outcome(&sent(user, Entry::of(call)), book, ROUTER, &r);
+    // The Take's 470,000 base: all of it, and one unit of 10^4 short of 480,000.
+    let Outcome::Filled { fills } = read(&route(1, 470_000)) else {
+        panic!("filled")
+    };
+    assert_eq!(fills[0].base, U256::from(470_000u32));
+    let Outcome::Expired { fills } = read(&route(1, 480_000)) else {
+        panic!("filled in part")
+    };
+    assert_eq!(fills[0].base, U256::from(470_000u32));
+    // A route of two hops, which v1 never signs, is judged by no amount.
+    assert_eq!(Entry::of(&route(2, 470_000)), Entry::Take(None));
 }
 
 /// Spec: BACKEND_API 4.2 (`modify`: NEW or PARTIALLY_FILLED, the order as modified, PARTIALLY_FILLED when the call paid

@@ -1,25 +1,25 @@
 //! `exchangeInfo` as the backend writes it (BACKEND_API 1.3): the book's listing settings and its markets, each with
-//! its tokens and its versions. The fields `v1` added after its first backends (1.1) are none where a backend leaves
-//! them out.
+//! its tokens and its versions.
 
 use alloy_primitives::{Address, U256};
 use olobook_core::protocol::ids::{MarketId, TokenId, VersionNo};
 use serde_json::Value;
 
-use super::{later, later_field, owned, small, small_or_null};
+use super::{next_market, or_null, rows, small, small_or_null};
 use crate::wire::{self, WireError};
 
-/// A market's token (BACKEND_API 1.3): its symbol, name and decimals as the indexing service read them at the token's
-/// registration, null when unreadable (IS SYNC 5.3).
+/// A market's token (BACKEND_API 1.3): its symbol, name and decimals as the indexing service read them, null when
+/// unreadable or not read yet (IS SYNC 5.3).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Token {
     /// The token's address.
     pub address: Address,
-    /// Its registry id in the book; none from a backend that predates it (1.1).
-    pub token_id: Option<TokenId>,
+    /// Its registry id in the book.
+    pub token_id: TokenId,
     /// Its symbol.
     pub symbol: Option<String>,
-    /// Its name; none where unreadable, and from a backend that predates it.
+    /// Its name.
     pub name: Option<String>,
     /// Its decimals.
     pub decimals: Option<u8>,
@@ -30,9 +30,9 @@ impl Token {
     pub fn read(v: &Value) -> Result<Self, WireError> {
         Ok(Self {
             address: wire::address(v, "address")?,
-            token_id: later_field(v, "tokenId", small)?.map(TokenId),
+            token_id: TokenId(small(v, "tokenId")?),
             symbol: wire::text_or_null(v, "symbol")?,
-            name: later_field(v, "name", owned)?,
+            name: wire::text_or_null(v, "name")?,
             decimals: small_or_null(v, "decimals")?,
         })
     }
@@ -40,6 +40,7 @@ impl Token {
 
 /// A version of a market (BACKEND_API 1.3 `versions`; OI 1.1): its terms for life.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct MarketVersion {
     /// The version.
     pub version: VersionNo,
@@ -65,6 +66,7 @@ impl MarketVersion {
 
 /// A market of `exchangeInfo` (BACKEND_API 1.3).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Market {
     /// The market.
     pub market_id: MarketId,
@@ -90,10 +92,10 @@ pub struct Market {
     pub symbol: String,
     /// The pair's default market: its non-proprietary market with the lowest id.
     pub default: bool,
-    /// Every version of the market, oldest first; none from a backend that predates them (1.1).
-    pub versions: Option<Vec<MarketVersion>>,
-    /// The block time of its listing, unix milliseconds; none from a backend that predates it.
-    pub listed_time: Option<u64>,
+    /// Every version of the market, oldest first.
+    pub versions: Vec<MarketVersion>,
+    /// The block time of its listing, unix milliseconds.
+    pub listed_time: u64,
 }
 
 impl Market {
@@ -112,10 +114,8 @@ impl Market {
             proprietary: wire::flag(v, "proprietary")?,
             symbol: wire::text(v, "symbol")?.to_owned(),
             default: wire::flag(v, "default")?,
-            versions: later_field(v, "versions", |v, n| {
-                wire::list(v, n)?.iter().map(MarketVersion::read).collect()
-            })?,
-            listed_time: later_field(v, "listedTime", wire::number)?,
+            versions: rows(v, "versions", MarketVersion::read)?,
+            listed_time: wire::number(v, "listedTime")?,
         })
     }
 
@@ -127,6 +127,7 @@ impl Market {
 
 /// A token pair with a fee floor or a maker share of its own (BACKEND_API 1.3 `listing.pairs`; OI 1.7).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ListingPair {
     /// The lower address of the two.
     pub token0: Address,
@@ -153,6 +154,7 @@ impl ListingPair {
 /// The book's listing settings (BACKEND_API 1.3 `listing`; OI 1.7), as Binance's `exchangeFilters` hold its
 /// exchange-wide rules.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Listing {
     /// What a listing pays now, native wei; a listing transaction reads it again when it is signed.
     pub fee: U256,
@@ -179,21 +181,46 @@ impl Listing {
     }
 }
 
-/// `exchangeInfo` (BACKEND_API 1.3): the book's listing settings and every market the backend serves.
+/// Which page of the markets, for the three reads that list them (BACKEND_API 1.3, 2): `exchangeInfo`, and
+/// `ticker/24hr` and `ticker/price` of every market. The default is the first page, of up to 1,000 markets. The next
+/// page is the one `after` the answer's `next`; an answer without one is the last. A service from before the pages
+/// answers every market to the default and does not know `after` and `limit`, which are sent only when given.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MarketPage {
+    /// `after`, the previous page's `next`: the markets with an id above it.
+    pub after: Option<MarketId>,
+    /// `limit`, markets: 1 to 1,000; none is the backend's 1,000.
+    pub limit: Option<u32>,
+}
+
+impl MarketPage {
+    /// Its parameters, each when given.
+    pub(crate) fn parameters(self) -> impl Iterator<Item = (&'static str, String)> {
+        let after = self.after.map(|m| ("after", m.0.to_string()));
+        let limit = self.limit.map(|l| ("limit", l.to_string()));
+        after.into_iter().chain(limit)
+    }
+}
+
+/// `exchangeInfo` (BACKEND_API 1.3): the book's listing settings and a page of the markets the backend serves.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ExchangeInfo {
-    /// The listing settings; none from a backend that predates them (1.1), and while the backend has not read them.
+    /// The listing settings; none when the view holds none.
     pub listing: Option<Listing>,
-    /// The markets, in market id order.
+    /// The page's markets, in market id order.
     pub markets: Vec<Market>,
+    /// The next page's [`MarketPage::after`]; none when no market follows.
+    pub next: Option<MarketId>,
 }
 
 impl ExchangeInfo {
     /// The body of `exchangeInfo`, its view apart.
     pub fn read(v: &Value) -> Result<Self, WireError> {
         Ok(Self {
-            listing: later(v, "listing").map(Listing::read).transpose()?,
+            listing: or_null(wire::field(v, "listing")?, Listing::read)?,
             markets: Market::read_all(v)?,
+            next: next_market(v)?,
         })
     }
 }

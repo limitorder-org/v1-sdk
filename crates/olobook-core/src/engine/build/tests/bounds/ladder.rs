@@ -81,8 +81,8 @@ fn signed(chain: &Chain, i: &Intent, b: &Build) -> Result<(), Refusal> {
 }
 
 /// Spec: TRANSACTIONS 3 ("Ladders": a modify of exactly the changed indices, built only when the request's mask is
-/// them: a preview without one, refused with another, never corrected), 5 (check 5: a modify signed only under the
-/// intent's mask); BACKEND_API 1.5 (a ladder's modify without its mask: a preview; another mask: -1100 `mask`)
+/// them: refused without one and with another, never corrected), 5 (check 5: a modify signed only under the
+/// intent's mask); BACKEND_API 1.5 (a ladder's modify without its mask, or under another: -1100 `mask`)
 #[test]
 fn a_modify_is_built_only_under_the_mask_of_its_changes() {
     let chain = slot();
@@ -92,7 +92,7 @@ fn a_modify_is_built_only_under_the_mask_of_its_changes() {
     assert_eq!(signed(&chain, &ladder(orders, Some(0b10)), &b), Ok(()));
     assert_eq!(
         built(ladder_build(&chain, &ladder(orders, None))),
-        Err(BuildError::Preview {
+        Err(BuildError::MissingBounds {
             missing: vec!["mask"]
         })
     );
@@ -287,7 +287,7 @@ fn a_slot_of_sub_orders_filled_whole_is_modified_not_posted() {
     let orders = [None, Some(bid1(2_000_000)), None, None];
     assert_eq!(
         built(ladder_build(&chain, &ladder(orders, None))),
-        Err(BuildError::Preview {
+        Err(BuildError::MissingBounds {
             missing: vec!["mask"]
         })
     );

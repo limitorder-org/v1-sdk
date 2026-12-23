@@ -3,29 +3,22 @@
 //! (`/v1/info`: protocol 1, this build's reducer, snapshot format 1) and finds its deployment there by its chain and
 //! its book, never another book of the chain, then reads it at the path listed for it (`{chainId}:{book}` when the
 //! service has more than one deployment on the chain). It imports the snapshot and compares its hashes, catches up with
-//! `/events` pages, then follows the stream: each block applied as the writer applied it, its registered tokens'
-//! metadata set, its book hash (or full hash) compared, and what it produced sent to subscribers; a rollback undone
-//! with the journal and sent to subscribers with its block and hash (BACKEND_API 6); a finalized block dropping journal
-//! entries. A hash that differs, a `410 reload_snapshot` or close 4410, a generation that changes, or a rollback below
-//! the snapshot loads the snapshot again, aside: the status says `Reloading` since it began and reads keep the old
-//! state, while the new one catches up with `/events` pages to within `swap_lag` blocks of the service's synced block,
-//! and is then swapped in in one step (BACKEND_API 1.4). A reload that fails stays `Reloading` and is tried
-//! again after a wait that doubles from `reconnect` up to 30 s, the old state following nothing meanwhile: it stays at
-//! the last block that passed its check, since every cause of a reload says it no longer matches the service's. Any
-//! other end of a connection resumes after the last applied block (IS API 4.3). A close 1012 resumes at once, unless
-//! that connection began less than `reconnect` before: the process stops after it published every committed block,
-//! and the instance's other processes serve the same API (SYNC.md 1, 7.6). A close 1013 or another code, a lost
-//! connection, a failed connect, or a stream silent past `timeouts.idle`, a few of its heartbeat intervals, resumes
-//! after `reconnect`. So no resume opens the stream within `reconnect` of the connection before it, and a service
-//! that closes with 1012 right after each resume meets the wait each time. Every request and the stream's handshake
-//! have time limits too ([`Timeouts`]), and a limit passed fails as `IndexerError::Timeout`. The state is read under a
-//! lock held only in synchronous closures, never across an await (CONTRIBUTING.md R24); [`IndexerSource::read_view`]
-//! gives the state and its view under one lock, so a response's view is the state its data was read from (BACKEND_API
-//! 1.4). What the service tells of itself is kept as last heard, with when ([`IndexerSource::indexer_head`]; IS API
-//! 1.3, 4.3; SYNC.md 6.4; BACKEND_API 1.7's readiness): a heartbeat's and an `/events` page's `status`,
-//! `chainHead` and `syncedBlock` as they are, a paused deployment's heartbeats included, and a block message as a
-//! synced block at least its own. The source keeps the values, not a verdict: what makes a service ready is its
-//! reader's rule.
+//! `/events` pages, then follows the stream: each block applied as the writer applied it, the metadata of the tokens it
+//! names set, each token's address compared with the state's first, its book hash (or full hash) compared, and what it
+//! produced sent to subscribers; a rollback undone with the journal and sent to subscribers with its block and hash
+//! (BACKEND_API 6); a finalized block dropping journal entries. What a failure leads to is said at [`IndexerSource`],
+//! and for each failure in the follower's module (`source/follow.rs`): the stream is opened again after the last
+//! applied block, or the snapshot is loaded again ([`ReloadReason`]), aside: the status says `Reloading` since it began and
+//! reads keep the old state, while the new one catches up with `/events` pages to within `swap_lag` blocks of the
+//! service's synced block, and is then swapped in in one step (BACKEND_API 1.4). Every request and the stream's
+//! handshake have time limits ([`Timeouts`]), and a limit passed fails as `IndexerError::Timeout`. The state is read
+//! under a lock held only in synchronous closures, never across an await (CONTRIBUTING.md R24);
+//! [`IndexerSource::read_view`] gives the state and its view under one lock, so a response's view is the state its data
+//! was read from (BACKEND_API 1.4). What the service tells of itself is kept as last heard, with when
+//! ([`IndexerSource::indexer_head`]; IS API 1.3, 4.3; SYNC.md 6.4; BACKEND_API 1.7's readiness): a heartbeat's and an
+//! `/events` page's `status`, `chainHead` and `syncedBlock` as they are, a paused deployment's heartbeats included, and
+//! a block message as a synced block at least its own. The source keeps the values, not a verdict: what makes a service
+//! ready is its reader's rule.
 
 use alloy_primitives::{Address, B256};
 use olobook_core::REDUCER_VERSION;
@@ -40,9 +33,10 @@ use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
 
 use super::client::{IndexerClient, Timeouts};
-use super::stream::{self, Frame, RELOAD_SNAPSHOT, SERVICE_RESTART};
-use super::types::{BlockMessage, Meta, ServiceStatus, StreamMessage};
-use crate::error::{IndexerError, TimedOut};
+use super::types::{BlockMessage, Meta, ServiceStatus};
+use crate::error::IndexerError;
+
+pub use follow::ReloadReason;
 
 /// Which hash each block is held to (STATE.md 9.1).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -67,7 +61,8 @@ pub struct IndexerOptions {
     pub page: u32,
     /// The wait before the stream is opened again, and the first between two tries of a reload. None after a close 1012
     /// on a connection begun at least this long before (IS API 4.3; SYNC.md 1, 7.6: the process stops, the instance's
-    /// others serve the same blocks): no resume opens the stream within it of the connection before.
+    /// others serve the same blocks): no resume opens the stream within it of the connection before. At least 10 ms: a
+    /// shorter one, zero too, is taken as 10 ms.
     pub reconnect: Duration,
     /// The most blocks a reloaded state may trail the service's synced block when it is swapped in (BACKEND_API 1.4,
     /// 1.7: the chain's configured lag); until then it catches up aside and reads keep the old state.
@@ -94,6 +89,7 @@ impl IndexerOptions {
 
 /// What changed in the state (sent to subscribers, in order).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SourceEvent {
     /// A block was applied to the followed state.
     Block {
@@ -118,10 +114,15 @@ pub enum SourceEvent {
         /// The block.
         block: u64,
     },
-    /// A reload began: the state of `generation` is still the one read, while a new one is loaded and caught up aside.
+    /// A reload began: the state of `generation` at `block` is still the one read, while a new one is loaded and caught
+    /// up aside.
     Reloading {
-        /// The generation still followed.
+        /// The generation still read.
         generation: u64,
+        /// The last applied block, where reads stay until `Reloaded`.
+        block: u64,
+        /// Why.
+        reason: ReloadReason,
     },
     /// A reloaded state was swapped in, caught up within `swap_lag` blocks of the service. A subscriber must drop every
     /// state it derived from earlier events, balances, allowances, depth and any other cache, and read again: the
@@ -139,7 +140,9 @@ pub enum SourceEvent {
 /// keep the old view and builds answer 503, within the reload's grace from `since`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SourceStatus {
-    /// The followed state is current.
+    /// No reload is due: the state read is the one the source keeps on the stream. This says nothing of the stream
+    /// itself: the status is the same while the service is not reached, or closes every stream. `heard_at` of
+    /// [`IndexerSource::indexer_head`] tells when the service was last heard.
     Following,
     /// A new state is loading and catching up aside since `since`.
     Reloading {
@@ -199,7 +202,21 @@ struct Shared {
     status: Mutex<SourceStatus>,
 }
 
-/// A state that follows an indexing service.
+/// A state that follows an indexing service, until [`IndexerSource::shutdown`], or until it is dropped.
+///
+/// What a failure of the stream leads to:
+///
+/// - **The stream is opened again after the last applied block**, the status still [`SourceStatus::Following`]: when it
+///   did not open, when the service closed it, and when it broke for the first time after that block. It broke when it
+///   ended without a close, was silent past [`Timeouts::idle`], or was closed with 1009 (message too big). The wait
+///   before it is [`IndexerOptions::reconnect`], none after a close 1012 (the process stops). A service that refuses or
+///   closes every stream is asked again for as long as it does.
+/// - **The snapshot is loaded again**, the status [`SourceStatus::Reloading`] until it is swapped in, for what a resume
+///   would not end; a [`ReloadReason`] says which: the service asks for it (a close 4410), a message is past 128 MiB,
+///   cannot be read or cannot be applied, a hash is not the state's, a rollback goes where the state cannot, or the
+///   stream broke for the second time in a row after the same block. A reload that fails, or that is asked for less
+///   than 30 s after the last one was swapped in, waits first: `reconnect`, then twice as long each time, up to 30 s.
+///   Reads keep the last state that passed its checks.
 pub struct IndexerSource {
     shared: Arc<Shared>,
     stop: watch::Sender<bool>,
@@ -268,9 +285,9 @@ async fn load(
     })
 }
 
-/// A block applied as the writer applied it, its tokens' metadata set, its hash compared. A block whose metadata or
-/// hash fails is undone with the journal before the error (STATE.md 6): the state stays at the last block that passed
-/// its check, and that is what reads see while a reload follows. Were the undo refused, the error is a reload's.
+/// A block applied as the writer applied it, the metadata of its message's tokens set, its hash compared. A block whose
+/// metadata or hash fails is undone with the journal before the error (STATE.md 6): the state stays at the last block
+/// that passed its check, and that is what reads see while a reload follows.
 fn apply(
     f: &mut Followed,
     block: &BlockMessage,
@@ -288,15 +305,16 @@ fn apply(
     match checked(f, block, check, &out) {
         Ok(()) => Ok(out),
         Err(error) => {
-            f.state
-                .rollback_to(before)
-                .map_err(|_| IndexerError::ReloadSnapshot)?;
+            f.state.rollback_to(before)?;
             Err(error)
         }
     }
 }
 
-/// An applied block's tokens' metadata set and its hash compared with the message's (STATE.md 9.1).
+/// The metadata of the message's tokens set and the block's hash compared with the message's (STATE.md 9.1). A token's
+/// metadata is a change of this block, whichever block registered the token (SYNC.md 5.3), so it is undone with it. It
+/// is set only for the token the message means: the one whose address the state holds for the id (STATE.md 2). No hash
+/// holds the metadata, so another token's would stay unseen.
 fn checked(
     f: &mut Followed,
     block: &BlockMessage,
@@ -304,14 +322,24 @@ fn checked(
     out: &BlockOutput,
 ) -> Result<(), IndexerError> {
     for token in &block.tokens {
+        let id = TokenId(token.token_id);
+        // An id the state does not hold is refused below.
+        let held = f.state.book().token(id).map(|t| t.address);
+        if let Some(held) = held.filter(|held| *held != token.address) {
+            return Err(IndexerError::TokenAddress {
+                token_id: token.token_id,
+                address: token.address,
+                held,
+            });
+        }
         let metadata = TokenMetadata {
             symbol: token.symbol.clone(),
             name: token.name.clone(),
             decimals: token.decimals,
-            block: token.metadata_block,
+            // The state keeps 0 for metadata not read (STATE.md 2).
+            block: token.metadata_block.unwrap_or(0),
         };
-        f.state
-            .set_token_metadata(TokenId(token.token_id), metadata)?;
+        f.state.set_token_metadata(block.number, id, metadata)?;
     }
     let hashes = if block.tokens.is_empty() {
         out.hashes
@@ -326,42 +354,6 @@ fn checked(
         });
     }
     Ok(())
-}
-
-/// A rollback to `to_block`, its hash checked; below the snapshot or out of the journal: reload.
-fn roll_back(f: &mut Followed, to_block: u64, to_hash: B256) -> Result<(), IndexerError> {
-    if to_block < f.snapshot_block {
-        return Err(IndexerError::ReloadSnapshot);
-    }
-    f.state
-        .rollback_to(to_block)
-        .map_err(|_| IndexerError::ReloadSnapshot)?;
-    if f.state.book().cursor().hash != to_hash {
-        return Err(IndexerError::ReloadSnapshot);
-    }
-    Ok(())
-}
-
-/// The longest wait between two tries of a reload.
-const RELOAD_BACKOFF_CAP: Duration = Duration::from_secs(30);
-
-/// The wait after `failed + 1` reloads failed in a row: `reconnect × 2^failed`, at most 30 s. The documents set no
-/// wait between tries; this one doubles so that a service that is down is not asked for its snapshot every second, and
-/// stops at 30 s, a few tries within the 120 s reload grace the default timeouts take (BACKEND_API 1.7).
-fn reload_backoff(reconnect: Duration, failed: u32) -> Duration {
-    reconnect
-        .saturating_mul(2u32.saturating_pow(failed))
-        .min(RELOAD_BACKOFF_CAP)
-}
-
-/// How a connection of the stream ended.
-enum Ended {
-    /// The snapshot must be loaded again: a hash that differs, a block that fails, a new generation, close 4410.
-    Reload,
-    /// Close 1012: the process stops, the instance's others serve the same blocks (SYNC.md 1, 7.6).
-    Restart,
-    /// Any other end, or a stop.
-    Resume,
 }
 
 /// What a message tells of the service: its own status, head and synced block (a heartbeat, an `/events` page's
@@ -429,8 +421,8 @@ impl Head {
 
 /// A state its caller holds, caught up with `/events` pages until none follows or it trails the service's synced
 /// block by at most `lag` (IS API 4.2; 1.3: a page is read at its synced block, so one that ends there leaves none to
-/// follow): each page held to the state's generation and heard, its rollback and its blocks applied. It touches no
-/// shared state and sends no event: when the state is seen, and what is told of it, is its caller's.
+/// follow): each page held to the state's generation and heard, its blocks applied. It touches no shared state and
+/// sends no event: when the state is seen, and what is told of it, is its caller's.
 async fn caught_up(
     client: &IndexerClient,
     options: &IndexerOptions,
@@ -447,13 +439,16 @@ async fn caught_up(
             return Err(IndexerError::ReloadSnapshot);
         }
         head.hear(Heard::told(&page.meta));
-        if let Some((to_block, to_hash)) = page.rollback {
-            roll_back(&mut f, to_block, to_hash)?;
-        }
         for block in &page.blocks {
             apply(&mut f, block, options.check)?;
         }
         let at = f.state.book().cursor().block;
+        if page.next.is_some() && at == cursor.block {
+            // IS API 4.2: `next` is the page's last block, so a page with one has a block. Asked again, it is the same.
+            return Err(IndexerError::Protocol(
+                "an events page with a next and no block",
+            ));
+        }
         // Clamps at 0: a state past the service's synced block trails it by nothing.
         let behind = page.meta.synced_block.saturating_sub(at);
         if page.next.is_none() || behind <= lag {
@@ -485,181 +480,14 @@ impl Shared {
     fn set_status(&self, status: SourceStatus) {
         *self.status.lock().unwrap_or_else(PoisonError::into_inner) = status;
     }
-
-    /// Loads the snapshot again aside, catches it up there, and swaps it in in one step (BACKEND_API 1.4): the
-    /// old state is read meanwhile, and the status says the reload since it began, across failed attempts.
-    async fn reload(&self) -> Result<(), IndexerError> {
-        let following =
-            *self.status.lock().unwrap_or_else(PoisonError::into_inner) == SourceStatus::Following;
-        if following {
-            let generation = self
-                .followed
-                .read()
-                .map_err(|_| IndexerError::Closed)?
-                .generation;
-            self.set_status(SourceStatus::Reloading {
-                since: Instant::now(),
-            });
-            self.send(SourceEvent::Reloading { generation });
-        }
-        let fresh = load(&self.client, self.config, self.options.check).await?;
-        let lag = self.options.swap_lag;
-        let fresh = caught_up(&self.client, &self.options, &self.head, lag, fresh).await?;
-        let (generation, block) = (fresh.generation, fresh.state.book().cursor().block);
-        self.with(|f| {
-            *f = fresh;
-            Ok(())
-        })?;
-        self.set_status(SourceStatus::Following);
-        self.reloads.fetch_add(1, Ordering::Relaxed);
-        self.send(SourceEvent::Reloaded { generation, block });
-        Ok(())
-    }
-
-    /// One stream message.
-    fn on_message(&self, message: StreamMessage) -> Result<(), IndexerError> {
-        match message {
-            StreamMessage::Hello { generation } => {
-                let same = self
-                    .followed
-                    .read()
-                    .map_err(|_| IndexerError::Closed)?
-                    .generation
-                    == generation;
-                if !same {
-                    return Err(IndexerError::ReloadSnapshot);
-                }
-            }
-            StreamMessage::Block(block) => {
-                self.head.hear(Heard::AtLeast(block.number));
-                let output = self.with(|f| apply(f, &block, self.options.check))?;
-                self.send(SourceEvent::Block {
-                    number: block.number,
-                    hash: block.hash,
-                    output: Arc::new(output),
-                });
-            }
-            StreamMessage::Rollback { to_block, to_hash } => {
-                self.with(|f| roll_back(f, to_block, to_hash))?;
-                self.send(SourceEvent::Rollback { to_block, to_hash });
-            }
-            StreamMessage::Finalized { block, hash } => {
-                // STATE.md 6.1: the journal is trimmed at a finalized message only.
-                self.with(|f| Ok(f.state.finalize(block, hash)?))?;
-                self.send(SourceEvent::Finalized { block });
-            }
-            StreamMessage::Heartbeat {
-                chain_head,
-                synced_block,
-                status,
-            } => self.head.hear(Heard::Told {
-                status,
-                chain_head,
-                synced_block,
-            }),
-            StreamMessage::Unknown => {}
-        }
-        Ok(())
-    }
-
-    /// One connection of the stream, until it closes.
-    async fn follow_once(&self, stop: &mut watch::Receiver<bool>) -> Result<Ended, IndexerError> {
-        let url = self.client.stream_url(Some(self.resume()?))?;
-        let Timeouts { connect, idle, .. } = self.options.timeouts;
-        let mut socket = stream::open(
-            url,
-            self.client.api_key(),
-            self.client.user_agent(),
-            connect,
-        )
-        .await?;
-        let silent = || IndexerError::Timeout {
-            what: TimedOut::Idle,
-            after: idle,
-        };
-        loop {
-            let frame = tokio::select! {
-                frame = tokio::time::timeout(idle, stream::next(&mut socket)) => {
-                    frame.map_err(|_| silent())??
-                }
-                _ = stop.changed() => return Ok(Ended::Resume),
-            };
-            match frame {
-                Frame::Message(message) => match self.on_message(message) {
-                    Ok(()) => {}
-                    Err(
-                        IndexerError::HashMismatch { .. }
-                        | IndexerError::ReloadSnapshot
-                        | IndexerError::Apply(_),
-                    ) => return Ok(Ended::Reload),
-                    Err(other) => return Err(other),
-                },
-                Frame::Closed(Some(RELOAD_SNAPSHOT)) => return Ok(Ended::Reload),
-                Frame::Closed(Some(SERVICE_RESTART)) => return Ok(Ended::Restart),
-                // 1013, another code or a lost connection: resume after the last applied block.
-                Frame::Closed(_) => return Ok(Ended::Resume),
-            }
-        }
-    }
-
-    /// Whether a reload is due: begun and not yet swapped in.
-    fn reloading(&self) -> bool {
-        matches!(
-            *self.status.lock().unwrap_or_else(PoisonError::into_inner),
-            SourceStatus::Reloading { .. }
-        )
-    }
-
-    /// The follower: the stream, reconnects and reloads, until stopped. A reload that fails is tried again after
-    /// [`reload_backoff`], each try within the client's time limits ([`Timeouts`]), until one swaps in; while one is
-    /// due the stream is not followed, so the followed state applies no block and stays at the last that passed. A
-    /// connection that ends resumes after `reconnect`, or at once after a close 1012 if it began at least `reconnect`
-    /// before: one immediate resume per close, none within `reconnect` of the connection before it.
-    async fn run(self: Arc<Self>, mut stop: watch::Receiver<bool>) {
-        // Reloads that failed in a row.
-        let mut failed: u32 = 0;
-        while !*stop.borrow() {
-            // The runtime's clock, which a test can pause.
-            let begun = tokio::time::Instant::now();
-            let ended = if self.reloading() {
-                Ended::Reload
-            } else {
-                match self.follow_once(&mut stop).await {
-                    Ok(ended) => ended,
-                    Err(IndexerError::ReloadSnapshot) => Ended::Reload,
-                    Err(_) => Ended::Resume,
-                }
-            };
-            if *stop.borrow() {
-                return;
-            }
-            let wait = match ended {
-                Ended::Reload => {
-                    if self.reload().await.is_ok() {
-                        failed = 0;
-                        continue;
-                    }
-                    let wait = reload_backoff(self.options.reconnect, failed);
-                    failed = failed.saturating_add(1);
-                    wait
-                }
-                Ended::Restart if begun.elapsed() >= self.options.reconnect => continue,
-                Ended::Restart | Ended::Resume => self.options.reconnect,
-            };
-            tokio::select! {
-                () = tokio::time::sleep(wait) => {}
-                _ = stop.changed() => return,
-            }
-        }
-    }
 }
 
 impl IndexerSource {
     /// Connects: the service's versions checked, the deployment of `options.book` found and `client` pointed at its
     /// path, the snapshot loaded and caught up with the events, the stream followed. The state is caught up before
-    /// anyone can read it or subscribe, so its catch-up sends no event; one whose pages it cannot follow loads the
-    /// snapshot again, once, and catches that up as a reload does. The path `client` was made with is replaced by the
-    /// one `/v1/info` lists for that deployment (IS API 1.7, 2.1): it is used only before then, and
+    /// anyone can read it or subscribe, so its catch-up sends no event; one whose pages ask for the snapshot again (a
+    /// [`ReloadReason`]) loads it once more and catches that up as a reload does. The path `client` was made with is
+    /// replaced by the one `/v1/info` lists for that deployment (IS API 1.7, 2.1): it is used only before then, and
     /// [`IndexerSource::api`] reads at the listed path.
     pub async fn connect(
         client: IndexerClient,
@@ -673,12 +501,12 @@ impl IndexerSource {
         // No lag: up to the service's synced block, where no page follows.
         let (followed, reloads) = match caught_up(&client, &options, &head, 0, loaded).await {
             Ok(followed) => (followed, 0),
-            Err(IndexerError::ReloadSnapshot | IndexerError::HashMismatch { .. }) => {
+            Err(error) if ReloadReason::of(&error).is_some() => {
                 let loaded = load(&client, config, options.check).await?;
                 let lag = options.swap_lag;
                 (caught_up(&client, &options, &head, lag, loaded).await?, 1)
             }
-            Err(other) => return Err(other),
+            Err(error) => return Err(error),
         };
         let (events, _) = broadcast::channel(1_024);
         let shared = Arc::new(Shared {
@@ -762,16 +590,16 @@ impl IndexerSource {
         &self.shared.client
     }
 
-    /// Stops following.
+    /// Stops following, and returns once the task has ended: at once but for a handshake or a reload under way, which
+    /// ends first. Dropping the source ends the task the same way, without waiting for it.
     pub async fn shutdown(self) {
         self.stop.send(true).ok();
         self.task.await.ok();
     }
 }
 
+mod follow;
 mod wait;
 
 #[cfg(test)]
 mod test_support;
-#[cfg(test)]
-mod tests;

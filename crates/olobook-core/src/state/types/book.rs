@@ -79,15 +79,15 @@ impl PairTerms {
 pub struct Token {
     /// Its address.
     pub address: Address,
-    /// Its symbol, read at the head (SYNC.md 5.3).
+    /// Its symbol, read at block `metadata_block` (SYNC.md 5.3); none where it is unreadable or not read yet.
     pub symbol: Option<String>,
-    /// Its name, read at the head.
+    /// Its name, read as the symbol is.
     pub name: Option<String>,
-    /// Its decimals, read at the head.
+    /// Its decimals, read as the symbol is.
     pub decimals: Option<u8>,
     /// The block of the listing that registered it.
     pub registered_block: u64,
-    /// The head the metadata was read at; 0 until read. Not hashed (STATE.md 9.1).
+    /// The block the metadata was read at; 0 until it is. Not hashed (STATE.md 9.1).
     pub metadata_block: u64,
 }
 

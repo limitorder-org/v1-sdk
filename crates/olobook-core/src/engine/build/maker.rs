@@ -5,17 +5,16 @@
 //! field is its maker, the wallet or the clone (OLO_INDEXING 2, 3: NotOrderOwner otherwise), a sub-order the maker's
 //! slot's; a claim needs something to claim at the view (TRANSACTIONS 3, "Nothing to claim": the book reverts it,
 //! NothingToClaim, and claims a batch slot's every filled sub-order at once), so a batch claim names its slot
-//! (`OrderRef::Slot`; TRANSACTIONS 3, "A batch claim names its slot"), one by a sub-order's index refused (`index`), and
-//! a slot is no order to amend or cancel (`kind`).
+//! (`OrderRef::Slot`; TRANSACTIONS 3, "A batch claim names its slot"). A claim by a sub-order's index, and an amend or
+//! a cancel of a slot, are refused (`order.kind`).
 
 use alloy_primitives::{Address, U256};
 
-use super::{
-    BuildContext, BuildError, Estimated, Planned, maker_of, place_flags, preview, take_settle,
-};
+use super::{BuildContext, BuildError, Planned, maker_of, missing, place_flags, take_settle};
 use crate::engine::error::EngineError;
+use crate::engine::estimate::EstimatedTake;
 use crate::engine::ladder::{LadderRequest, plan as ladder_plan};
-use crate::engine::limit::{LimitPlan, LimitRequest, limit_crossing};
+use crate::engine::limit::{LimitPlan, LimitRequest, RestPlan, limit_crossing};
 use crate::engine::overlay::Overlay;
 use crate::protocol::batch_word::BatchKind;
 use crate::protocol::calls::{BookCall, BrokerCall, Call};
@@ -39,7 +38,7 @@ pub(super) fn limit_order(
             parameter: "quoteOrderQty",
         }));
     };
-    let limit_tick = bounds.limit_tick.ok_or(preview("limitTick"))?;
+    let limit_tick = bounds.limit_tick.ok_or(missing("limitTick"))?;
     let is_bid = side == Side::Buy;
     let mut req = LimitRequest {
         market: intent.market,
@@ -57,47 +56,43 @@ pub(super) fn limit_order(
     if crossing && !maker_only {
         req.settle = take_settle(intent);
         if bounds.version.is_none() {
-            return Err(preview("version"));
+            return Err(missing("version"));
         }
     }
-    let (op, estimated) = limit_op(view, intent.market, limit_crossing(view, &req, crossing)?);
-    let (main, to) = maker_call(intent, ctx, op)?;
-    Ok(Planned::of(main, to, estimated))
-}
-
-/// A limit plan's operation and estimate.
-fn limit_op(view: &Overlay<'_>, market: MarketId, plan: LimitPlan) -> (MarketOp, Estimated) {
-    match plan {
+    let planned = match limit_crossing(view, &req, crossing)? {
         LimitPlan::Place { k, params, .. } => {
-            let current = view
+            let pos = params.pos;
+            let (main, to) = maker_call(intent, ctx, MarketOp::Place { k, p: params })?;
+            let version = view
                 .state()
                 .book()
-                .market(market)
+                .market(intent.market)
                 .map(|m| m.current_version)
-                .unwrap_or_default();
-            let estimated = Estimated {
-                take: None,
-                expected: Some((current, params.pos)),
-            };
-            (MarketOp::Place { k, p: params }, estimated)
+                .ok_or(EngineError::UnknownMarket(intent.market))?;
+            Planned {
+                expected_order: Some(OrderRef::Pool { version, pos }),
+                ..Planned::of(main, to)
+            }
         }
         LimitPlan::TakeThenRest(plan) => {
-            let crate::engine::limit::RestPlan {
+            let RestPlan {
                 k,
                 params,
                 list,
                 outcome,
                 ..
             } = *plan;
-            (
-                MarketOp::TakeThenRest { k, list, p: params },
-                Estimated {
-                    take: Some(outcome),
-                    expected: None,
-                },
-            )
+            // Its take alone, on the book itself.
+            let estimated = EstimatedTake::of(view, (intent.market, is_bid), &outcome, None)?;
+            let op = MarketOp::TakeThenRest { k, list, p: params };
+            let (main, to) = maker_call(intent, ctx, op)?;
+            Planned::taking(main, to, estimated)
         }
-    }
+    };
+    Ok(Planned {
+        crosses: Some(crossing),
+        ..planned
+    })
 }
 
 /// A book operation as the book's entry, or the clone's with the `Settlement` the intent and the operation call for.
@@ -150,7 +145,7 @@ pub(super) fn amend(
     let (main, to) = maker_call(intent, ctx, op)?;
     Ok(Planned {
         order_side: Some(is_bid),
-        ..Planned::of(main, to, Estimated::default())
+        ..Planned::of(main, to)
     })
 }
 
@@ -209,7 +204,9 @@ fn amend_op(
             Ok((version, o.is_bid, MarketOp::Batch { k, p, amounts }))
         }
         // A slot is a claim's (TRANSACTIONS 3, "A batch claim names its slot").
-        OrderRef::Slot { .. } => Err(BuildError::Illegal(Illegal { parameter: "kind" })),
+        OrderRef::Slot { .. } => Err(BuildError::Illegal(Illegal {
+            parameter: "order.kind",
+        })),
     }
 }
 
@@ -259,7 +256,9 @@ pub(super) fn settle(
         } => {
             // A batch claim pays the slot's every filled sub-order: it names the slot (TRANSACTIONS 3).
             if claim {
-                return Err(BuildError::Illegal(Illegal { parameter: "index" }));
+                return Err(BuildError::Illegal(Illegal {
+                    parameter: "order.kind",
+                }));
             }
             let key = (intent.market, version, maker_of(intent), slot);
             view.sub(key, index).ok_or(BuildError::NothingToDo)?;
@@ -274,7 +273,9 @@ pub(super) fn settle(
         }
         OrderRef::Slot { version, slot } => {
             if !claim {
-                return Err(BuildError::Illegal(Illegal { parameter: "kind" }));
+                return Err(BuildError::Illegal(Illegal {
+                    parameter: "order.kind",
+                }));
             }
             let key = (intent.market, version, maker_of(intent), slot);
             if !slot_has_fill(view, key) {
@@ -290,7 +291,7 @@ pub(super) fn settle(
         }
     };
     let (main, to) = maker_call(intent, ctx, op)?;
-    Ok(Planned::of(main, to, Estimated::default()))
+    Ok(Planned::of(main, to))
 }
 
 /// A batch cancel or claim of `slot` in `version`: its kind, slot, mask and flags, no order named.
@@ -328,7 +329,7 @@ fn slot_has_fill(view: &Overlay<'_>, key: SlotKey) -> bool {
 /// A ladder (TRANSACTIONS 2: `manageBatchSubs`, each token's new escrows whole, which no one maxIn holds; 3,
 /// "Ladders"): one call, or refused when it needs two (changes with drops, a slot of an older version) or none. The
 /// request's mask, when given, is the indices the call acts on, a post's orders, a modify's or a cancel's mask, and is
-/// refused when it is not; a modify requires it, a preview without one.
+/// refused when it is not; a modify requires it.
 pub(super) fn ladder(
     view: &Overlay<'_>,
     intent: &Intent,
@@ -369,7 +370,7 @@ pub(super) fn ladder(
             }),
     };
     if mask.is_none() && call.params.kind == BatchKind::Modify {
-        return Err(preview("mask"));
+        return Err(missing("mask"));
     }
     if mask.is_some_and(|m| m != acted) {
         return Err(BuildError::Illegal(Illegal { parameter: "mask" }));
@@ -380,5 +381,5 @@ pub(super) fn ladder(
         amounts: call.amounts,
     };
     let (main, to) = maker_call(intent, ctx, op)?;
-    Ok(Planned::of(main, to, Estimated::default()))
+    Ok(Planned::of(main, to))
 }

@@ -1,8 +1,11 @@
 //! The undo journal (STATE.md 6). Every write of the state goes through [`DeploymentState::set`], which records the
 //! entity's value before its first change in the block (STATE.md 6.1), updates the hashes (STATE.md 9.1) and the
 //! views (STATE.md 3); a take window's appends and drops go through [`DeploymentState::append_take`] and
-//! [`DeploymentState::drop_takes`] (STATE.md 4.1, 6.1). Each event's first changes are also kept apart until the
-//! event succeeds, so a handler that fails is undone at once and leaves the state as it was (CONTRIBUTING.md R10).
+//! [`DeploymentState::drop_takes`] (STATE.md 4.1, 6.1), and a version's new warm ranges through
+//! [`DeploymentState::append_warm`]: such a list only grows (EVENTS.md 4.5), so the journal keeps its length before the
+//! block, not the list (STATE.md 6.2), and its terms, which cover the whole list, are computed once, at the block's end
+//! (STATE.md 9.1). Each event's first changes are also kept apart until the event succeeds, so a handler that fails is
+//! undone at once and leaves the state as it was (CONTRIBUTING.md R10).
 //! Each block's record holds the cursor before it (STATE.md 6.1, "The cursor"); a rollback restores entities, windows
 //! and cursor, newest block first (STATE.md 6.3).
 
@@ -10,7 +13,7 @@ use alloy_primitives::B256;
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::DeploymentState;
-use super::book_state::Entry;
+use super::book_state::{Entry, VersionKey};
 use super::entities::{Change, Entity, EntityKey};
 use super::records::row_edits;
 use crate::protocol::error::UnitsError;
@@ -18,7 +21,8 @@ use crate::protocol::ids::MarketId;
 use crate::state::error::UndoError;
 use crate::state::hash::{self, Terms};
 use crate::state::tables::Table;
-use crate::state::types::WindowTake;
+use crate::state::tables::images::warm_rows;
+use crate::state::types::{WarmRange, WindowTake};
 
 /// The cursor before a block (STATE.md 6.2, the record's `cursor`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,6 +80,9 @@ pub(super) struct OpenBlock {
     pub(super) event_seen_rows: BTreeSet<RowKey>,
     pub(super) event_writes: Vec<(RowKey, Option<Vec<u8>>)>,
     event_windows: Vec<WindowOp>,
+    /// The versions whose warm range lists grew in the block: their terms are those of the block's start until
+    /// `close` computes them.
+    grown: BTreeSet<VersionKey>,
 }
 
 /// The records of the applied blocks above the finalized one, oldest first, and the block being applied.
@@ -103,6 +110,7 @@ impl OpenBlock {
             event_seen_rows: BTreeSet::new(),
             event_writes: Vec::new(),
             event_windows: Vec::new(),
+            grown: BTreeSet::new(),
         }
     }
 
@@ -199,6 +207,56 @@ impl DeploymentState {
             old.as_ref().map(|entry| &entry.value),
             E::table(&self.tables).get(&key).map(|entry| &entry.value),
         );
+    }
+
+    /// Appends ranges to a version's warm range list (EVENTS.md 4.5). The journal keeps the list's length before, the
+    /// ranges' rows are the only ones written, and the list's terms are computed when the block closes: what an event
+    /// costs does not grow with the list.
+    pub(crate) fn append_warm(&mut self, key: VersionKey, ranges: &[WarmRange]) {
+        let list = self
+            .tables
+            .book
+            .warm_ranges
+            .entry(key)
+            .or_insert_with(|| Entry {
+                value: Vec::new(),
+                terms: Terms::default(),
+            });
+        let before = (list.value.len(), list.terms);
+        list.value.extend_from_slice(ranges);
+        match self.journal.open.as_mut() {
+            Some(open) => {
+                if open.event_seen.insert(EntityKey::WarmRanges(key)) {
+                    open.event.push(Change::WarmGrown(key, before.0, before.1));
+                }
+                open.record_rows(row_edits(Vec::new(), warm_rows(key, ranges)));
+                open.grown.insert(key);
+            }
+            None => self.hash_warm(key),
+        }
+    }
+
+    /// Computes the terms of a version's warm range list, as it is now, into the hashes (STATE.md 9.1).
+    fn hash_warm(&mut self, key: VersionKey) {
+        if let Some(list) = self.tables.book.warm_ranges.get_mut(&key) {
+            let terms = hash::warm_terms(key, &list.value);
+            self.hashes.replace(list.terms, terms);
+            list.terms = terms;
+        }
+    }
+
+    /// Takes a version's warm range list back to its first `len` ranges, whose terms are `terms`: the undo of its
+    /// growth (STATE.md 6.3). An empty list does not exist (STATE.md 6.1).
+    pub(super) fn shorten_warm(&mut self, key: VersionKey, len: usize, terms: Terms) {
+        let Some(list) = self.tables.book.warm_ranges.get_mut(&key) else {
+            return;
+        };
+        self.hashes.replace(list.terms, terms);
+        list.terms = terms;
+        list.value.truncate(len);
+        if list.value.is_empty() {
+            self.tables.book.warm_ranges.remove(&key);
+        }
     }
 
     /// Appends a take to a market's window (STATE.md 4.1).
@@ -357,13 +415,23 @@ impl DeploymentState {
 
     /// Closes the open block's record and moves the cursor to the block.
     pub(crate) fn end_block(&mut self, block: u64, hash: B256, time: u64) {
-        if let Some(mut open) = self.journal.open.take() {
-            open.commit_event();
-            self.journal.tail.push(open.record);
+        if let Some(open) = self.journal.open.take() {
+            let record = self.close(open);
+            self.journal.tail.push(record);
         }
         self.tables.book.cursor.block = block;
         self.tables.book.cursor.hash = hash;
         self.tables.book.cursor.time = time;
+    }
+
+    /// A block's record once nothing more is applied in it: its last event's changes kept, and the terms of the warm
+    /// range lists that grew in it computed.
+    pub(super) fn close(&mut self, mut open: OpenBlock) -> BlockRecord {
+        open.commit_event();
+        for key in open.grown {
+            self.hash_warm(key);
+        }
+        open.record
     }
 
     /// Undoes everything the open block changed and drops its record: a block that failed leaves no trace.
@@ -473,6 +541,15 @@ impl DeploymentState {
         self.tables.book.cursor.finalized_hash = hash;
         self.journal.tail.retain(|record| record.block > block);
         Ok(())
+    }
+
+    /// The changes the journal holds that have a warm range list itself, not its length (STATE.md 6.2).
+    #[cfg(test)]
+    pub(crate) fn lists_held(&self) -> usize {
+        let changes = self.journal.tail.iter().flat_map(|record| &record.memory);
+        changes
+            .filter(|change| matches!(change, Change::WarmRanges(..)))
+            .count()
     }
 
     /// The kinds of the entities the last applied block changed, in the order recorded (STATE.md 6.1, 6.2).

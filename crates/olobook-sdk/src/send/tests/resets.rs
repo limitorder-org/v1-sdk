@@ -1,11 +1,11 @@
 //! A token's `[approve_reset, approve]` group sent by its allowance at the node's latest block (TRANSACTIONS 4, "Reset
-//! first", "No simulation yet"; BACKEND_API 1.4, 3.6): covered, neither signed; at 0, the approve alone; between, the
+//! first", "Approvals first"; BACKEND_API 1.4, 3.6): covered, neither signed; at 0, the approve alone; between, the
 //! reset alone and what follows it left for the next build.
 
 use super::*;
 
 /// Spec: TRANSACTIONS 4 ("Reset first": `approve(spender, 0)` right before the approval of a token that refuses to
-/// change a non-zero allowance; "No simulation yet": the client builds again once its approvals land); the module's
+/// change a non-zero allowance; "Approvals first": the client builds again once its approvals land); the module's
 /// order (a reset of a non-zero allowance is sent alone): the approve after it, whose estimate reverts until the reset
 /// is in a block, is neither estimated nor signed; a build again before the reset lands sends another reset, at the
 /// next nonce, and one after it the approve alone
@@ -66,7 +66,7 @@ async fn a_reset_of_an_allowance_already_at_zero_is_skipped_and_the_approve_sent
     assert_eq!(wallet.nonces(), [COUNTED, COUNTED + 1, COUNTED + 2]);
 }
 
-/// Spec: TRANSACTIONS 4 (the base token's group first; "No simulation yet"); the module's order (a reset of a non-zero
+/// Spec: TRANSACTIONS 4 (the base token's group first; "Approvals first"); the module's order (a reset of a non-zero
 /// allowance is sent alone, what follows it with the next build): the base token's approve, then the quote token's
 /// reset, and its approve neither estimated nor signed
 #[tokio::test]

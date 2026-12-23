@@ -33,8 +33,13 @@ pub(crate) fn withdraw(user: Address, token: Address, to: Address, amount: u64) 
 
 /// A token's `Transfer` (EVENTS.md 3.6), emitted by the token.
 pub(crate) fn transfer(from: Address, to: Address, value: u64) -> Ev {
+    transfer_of(from, to, U256::from(value))
+}
+
+/// The same of a value past 64 bits.
+pub(crate) fn transfer_of(from: Address, to: Address, value: U256) -> Ev {
     let topics = vec![t::TRANSFER, address_topic(from), address_topic(to)];
-    (topics, words(&[U256::from(value)]))
+    (topics, words(&[value]))
 }
 
 pub(crate) fn clone_initialized(owner: Address) -> Ev {

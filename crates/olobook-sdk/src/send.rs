@@ -53,11 +53,12 @@ use crate::signer::{Eip1559, Signature, Signer};
 
 /// What a send did.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Outcome {
     /// The main was signed and sent.
     Sent(Box<PendingTx>),
-    /// The approvals were signed and sent; build again once they land, and only then (TRANSACTIONS 4, "No simulation
-    /// yet"). A token's reset to 0 is sent alone, what follows it waiting for that build. One made before they land
+    /// The approvals were signed and sent; build again once they land, and only then (TRANSACTIONS 4, "Approvals
+    /// first"). A token's reset to 0 is sent alone, what follows it waiting for that build. One made before they land
     /// spends for nothing: on a reset's path another reset and a nonce, on a path that skipped the reset an approve
     /// sent again, which reverts on chain once the first lands.
     Approvals(Vec<PendingTx>),
@@ -81,8 +82,27 @@ impl Drop for Taken<'_> {
     }
 }
 
-/// A transaction as the node takes it: fees, a gas limit 20% over the estimate, and as its nonce the node's count of
-/// the sender's transactions, its pool's included, which [`signed`] raises past the nonces taken.
+/// The most gas one transaction may use on `chain_id`, where TRANSACTIONS 3, "Flips", gives it: Ethereum and Base
+/// (EIP-7825), BSC (BEP-652), and Robinhood Chain (its `ArbGasInfo.getMaxTxGasLimit()`). A node refuses a transaction
+/// with a limit above it, whatever the call uses.
+fn most_gas(chain_id: u64) -> Option<u64> {
+    match chain_id {
+        1 | 56 | 8_453 => Some(16_777_216),
+        4_663 => Some(32_000_000),
+        _ => None,
+    }
+}
+
+/// The gas limit of a transaction estimated to use `gas`: 20% over it, but no more than the chain lets one transaction
+/// use, and never below the estimate itself, which a node that gave one past that is left to judge.
+fn gas_limit(chain_id: u64, gas: u64) -> u64 {
+    // 20% over: below u64::MAX for any block's gas, saturating otherwise.
+    let over = gas.saturating_add(gas / 5);
+    most_gas(chain_id).map_or(over, |most| over.min(most).max(gas))
+}
+
+/// A transaction as the node takes it: fees, a gas limit over the estimate ([`gas_limit`]), and as its nonce the node's
+/// count of the sender's transactions, its pool's included, which [`signed`] raises past the nonces taken.
 async fn prepared(rpc: &Rpc, from: Address, tx: &UnsignedTx) -> Result<Eip1559, SdkError> {
     let gas = rpc.estimate_gas(from, tx.to, &tx.data, tx.value).await?;
     let (price, tip) = rpc.fees().await?;
@@ -93,8 +113,7 @@ async fn prepared(rpc: &Rpc, from: Address, tx: &UnsignedTx) -> Result<Eip1559, 
         max_priority_fee_per_gas: tip,
         // A fee cap of twice the price: below u128::MAX for any price a node reports, saturating otherwise.
         max_fee_per_gas: price.saturating_mul(2).max(tip),
-        // A gas limit 20% over the estimate: below u64::MAX for any block's gas.
-        gas_limit: gas.saturating_add(gas / 5),
+        gas_limit: gas_limit(tx.chain_id, gas),
         to: tx.to,
         value: tx.value,
         data: tx.data.clone(),
@@ -191,7 +210,7 @@ async fn group_at_latest(
 
 /// The approvals, each prepared, signed, kept and sent in turn, a token's group by its allowance at the latest block:
 /// one it covers not at all, one at 0 its approve alone, one between its reset alone, the last approval sent, the rest
-/// left for the build the client makes once it lands (TRANSACTIONS 4, "Reset first", "No simulation yet").
+/// left for the build the client makes once it lands (TRANSACTIONS 4, "Reset first", "Approvals first").
 async fn approvals<S: Signer>(
     rpc: &Rpc,
     signer: &S,

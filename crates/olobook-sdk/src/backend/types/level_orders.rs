@@ -6,12 +6,13 @@ use alloy_primitives::{Address, U256};
 use olobook_core::protocol::ids::{MarketId, Pos, Slot, VersionNo};
 use serde_json::Value;
 
-use super::{FilledOrder, OrderKind, owned, small};
+use super::{OrderKind, OrderName, owned, small};
 use crate::wire::{self, WireError};
 
 /// A resting order of a level of `bids` or `asks` (BACKEND_API 2, "A level's orders"): where it is, as an order's
 /// (4.3), the account holding it and the wallet behind it, and its open amount.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct BookOrder {
     /// Its market.
     pub market_id: MarketId,
@@ -36,10 +37,10 @@ pub struct BookOrder {
 impl BookOrder {
     /// `{ marketId, version, kind, pos, slot, index, maker, owner, quantity }`.
     pub fn read(v: &Value) -> Result<Self, WireError> {
-        let at = FilledOrder::read(v)?;
+        let at = OrderName::read(v)?;
         Ok(Self {
             market_id: MarketId(small(v, "marketId")?),
-            version: VersionNo(small(v, "version")?),
+            version: at.version,
             kind: at.kind,
             pos: at.pos,
             slot: at.slot,
@@ -54,6 +55,7 @@ impl BookOrder {
 /// A JIT order of a level of `jitBids` or `jitAsks` (BACKEND_API 2, "A level's orders"): what a flip of a Flip to Make
 /// pair would add to the pair's other leg (IS ALGORITHMS 7.3).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct JitOrder {
     /// Its market.
     pub market_id: MarketId,

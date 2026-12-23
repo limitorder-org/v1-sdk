@@ -3,11 +3,12 @@
 //! the router; a strategy's flip in the same transaction is someone else's.
 //!
 //! - `place`: NEW with its order id from Placed (version and position as landed).
-//! - A take (book `take`, router `swap`): FILLED when its amount is filled to its unit, else EXPIRED, with the fills.
-//!   In base mode the amount is filled to its unit when what it left is at most its maxLeft (0 without FOK). In quote
-//!   mode a FOK take that mined is filled. Without FOK it is filled when the next unit of the order it stopped in would
-//!   pass the budget, judged with the walk's own rule over the verified calldata's list and the logged fills. The next
-//!   listed order's q is in neither, so only the order it stopped in is judged.
+//! - A take (book `take`, router `swap`, router `swapRoute` of one hop): FILLED when its amount is filled to its unit,
+//!   else EXPIRED, with the fills. In base mode the amount is filled to its unit when what it left is at most its
+//!   maxLeft (0 without FOK). In quote mode a FOK take that mined is filled. Without FOK it is filled when the next
+//!   unit of the order it stopped in would pass the budget, judged with the walk's own rule over the verified
+//!   calldata's list and the logged fills. The next listed order's q is in neither, so only the order it stopped in is
+//!   judged.
 //! - `takeThenRest`: PARTIALLY_FILLED with the rest's order id when a rest was placed; with no Placed, FILLED when its
 //!   fills are its whole amount, else EXPIRED (the remainder stayed with the user).
 //! - `modify`: the order as modified, NEW, or PARTIALLY_FILLED when the call paid fills (a Claimed).
@@ -22,7 +23,7 @@
 use alloy_primitives::{Address, U256};
 use olobook_core::engine::walk::one_more_unit_fits;
 use olobook_core::protocol::batch_word::{BatchKind, BatchPacked, MainWord};
-use olobook_core::protocol::calls::{BookCall, BrokerCall, Call, RouterCall};
+use olobook_core::protocol::calls::{BookCall, BrokerCall, Call};
 use olobook_core::protocol::events::{BookEvent, Take, decode_book};
 use olobook_core::protocol::fills::FillRecord;
 use olobook_core::protocol::ids::{MarketId, Pos, Slot, Tick, TokenId, VersionNo};
@@ -76,10 +77,12 @@ impl TakeAmount {
 
 /// The entry a main called, for its result (BACKEND_API 4.2's table).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Entry {
     /// `place`, a clone's `place`.
     Place,
-    /// The book's `take`, router `swap` (none for a route).
+    /// The book's `take`, router `swap` and `swapRoute` of one hop; none for a route of more hops, which v1 never
+    /// signs.
     Take(Option<TakeAmount>),
     /// `takeThenRest`: its base amount.
     TakeThenRest {
@@ -130,12 +133,11 @@ impl Entry {
             Call::Book(BookCall::Op(op)) | Call::Broker(BrokerCall::Op { op, .. }) => {
                 Self::of_op(op)
             }
-            Call::Router(RouterCall::Swap(s) | RouterCall::SwapWithPermit(s, _)) => Self::Take(
-                Some(TakeAmount::of(&s.take, Tag::of_config(s.c), &s.list, true)),
+            Call::Router(router) => Self::Take(
+                router
+                    .one_take()
+                    .map(|t| TakeAmount::of(t.take, Tag::of_config(t.c), t.list, true)),
             ),
-            Call::Router(RouterCall::SwapRoute { .. } | RouterCall::SwapRouteWithPermit { .. }) => {
-                Self::Take(None)
-            }
             Call::Book(BookCall::Deposit { token, .. })
             | Call::Broker(BrokerCall::DepositToBook { token, .. }) => {
                 Self::Deposit { token: *token }
@@ -149,6 +151,7 @@ impl Entry {
 
 /// An order's id: its market, version and position as it landed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct OrderId {
     /// The market.
     pub market: MarketId,
@@ -160,6 +163,7 @@ pub struct OrderId {
 
 /// An order as a log gives it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Order {
     /// Its id.
     pub id: OrderId,
@@ -188,6 +192,7 @@ impl Order {
 
 /// One Take's fills.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct TakeFills {
     /// The market.
     pub market: MarketId,
@@ -218,6 +223,7 @@ impl TakeFills {
 
 /// A modified order's status.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum OrderStatus {
     /// `NEW`.
     New,
@@ -227,6 +233,7 @@ pub enum OrderStatus {
 
 /// A sub-order a batch call acted on: its index and what rests there after the call (none when it emptied).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct SubResult {
     /// The index.
     pub index: u8,
@@ -236,6 +243,7 @@ pub struct SubResult {
 
 /// A mined transaction's result (BACKEND_API 4.2).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Outcome {
     /// `NEW`: a place's order, or a takeThenRest's rest that filled nothing.
     New {

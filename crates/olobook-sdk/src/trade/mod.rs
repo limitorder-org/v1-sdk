@@ -7,31 +7,39 @@
 //! follows a market's depth (BACKEND_API 2).
 
 mod book;
+mod gas;
 mod maker;
 mod reset;
 mod router;
 mod taker;
 
 pub use book::{DepthUpdate, OrderBook};
+pub use gas::usd_settings;
 pub use maker::Maker;
 pub use reset::ResetTokens;
 pub use router::Router;
-pub use taker::{Quote, QuoteMaker, Taker, quote_query};
+pub use taker::{EngineQuote, Quote, Taker};
+
+pub use crate::backend::types::QuoteMaker;
 
 use std::sync::Arc;
 
 use alloy_primitives::{Address, U256};
+use olobook_core::derived::usd::UsdSettings;
 use olobook_core::engine::build::{Build, BuildContext, build};
+use olobook_core::engine::gas::GasPrices;
 use olobook_core::engine::overlay::Overlay;
 use olobook_core::protocol::calls::{Call, encode_call};
-use olobook_core::protocol::intent::{ApprovalMode, ConfirmedBounds, Intent};
+use olobook_core::protocol::ids::{MarketId, TokenId};
+use olobook_core::protocol::intent::{ApprovalMode, ConfirmedBounds, Intent, Row};
 use olobook_core::protocol::verify::{TxKind, UnsignedTx};
+use olobook_core::state::DeploymentState;
 
 use crate::backend::BackendSource;
 use crate::confirm::Confirmation;
 use crate::error::{BackendError, SdkError};
 use crate::facts::{ChainConfig, read};
-use crate::indexer::IndexerSource;
+use crate::indexer::{IndexerSource, View};
 use crate::pending::PendingTxs;
 use crate::rpc::{BlockRef, Rpc};
 use crate::send::{Outcome, send};
@@ -60,6 +68,11 @@ pub enum Mode {
 pub struct ThickOptions {
     /// The seed of each build's position draws (OLO_INDEXING 6).
     pub seed: Seed,
+    /// What the USD prices that weigh gas against a price are computed with (TRANSACTIONS 3, "What gas costs"): none is
+    /// [`usd_settings`] of the client's chain. Where they price the market's quote token or the router's WETH at
+    /// nothing, its takes go by price alone, and a quote says so ([`EngineQuote::gas_price`]); a market quoted in WETH
+    /// needs neither.
+    pub usd: Option<UsdSettings>,
 }
 
 /// The seed of a thick build's position draws (OLO_INDEXING 6: a place's position is picked at random; the core takes
@@ -147,30 +160,18 @@ impl Client {
     }
 
     /// An intent's transactions under the bounds the user confirmed: `[approve_reset?, approve?]` for each token the
-    /// main pulls from the wallet, base first, then the main (TRANSACTIONS 4; BACKEND_API 3.6).
-    pub async fn prepare(
-        &self,
-        intent: &Intent,
-        bounds: &ConfirmedBounds,
-    ) -> Result<Vec<UnsignedTx>, SdkError> {
-        self.prepared(intent, bounds, None).await
-    }
-
-    /// [`Client::prepare`] from a view at or above `min_block`, the block a transaction landed in, say (BACKEND_API
+    /// main pulls from the wallet, base first, then the main (TRANSACTIONS 4; BACKEND_API 3.6). A build without a bound
+    /// its request requires is [`SdkError::MissingBounds`], in both modes.
+    ///
+    /// With `min_block`, the block a transaction landed in, say, they are built from a view at or above it (BACKEND_API
     /// 1.4, 4.1), failing fast in both modes with [`SdkError::NotSynced`] while the view is below it: thin mode passes
     /// `minBlock` with the build and reads the backend's `409 not_synced`; thick mode reads the followed view and
     /// builds under the same lock, so the build's state is at or above it. A thick client waits for its state with
     /// `IndexerSource::wait_for_block`.
-    pub async fn prepare_at(
-        &self,
-        intent: &Intent,
-        bounds: &ConfirmedBounds,
-        min_block: u64,
-    ) -> Result<Vec<UnsignedTx>, SdkError> {
-        self.prepared(intent, bounds, Some(min_block)).await
-    }
-
-    async fn prepared(
+    ///
+    /// A thick build of a take that may pass an order over for its gas reads the chain's gas price on the client's node
+    /// first, and goes by price alone when that gives none (TRANSACTIONS 3, "Picking orders", "Without a gas price").
+    pub async fn prepare(
         &self,
         intent: &Intent,
         bounds: &ConfirmedBounds,
@@ -178,32 +179,46 @@ impl Client {
     ) -> Result<Vec<UnsignedTx>, SdkError> {
         match &self.mode {
             Mode::Thick { source, options } => {
-                let ctx = BuildContext {
+                let mut ctx = BuildContext {
                     book: self.config.book,
                     router: self.config.router,
                     weth: self.config.weth,
                     fee_on_transfer: self.config.fee_on_transfer.clone(),
                     seed: options.seed.draw()?,
+                    gas: GasPrices::default(),
                 };
-                let built = source.read_view(|state, view| match min_block {
-                    Some(min_block) if view.block < min_block => Err(SdkError::NotSynced {
-                        view: view.block,
-                        min_block,
-                    }),
-                    _ => build(&Overlay::new(state), intent, bounds, &ctx).map_err(SdkError::from),
-                })??;
+                let gas = if weighs_gas(intent) {
+                    self.chain_gas(options).await
+                } else {
+                    None
+                };
+                let built = read_at(source, min_block, |state, _| {
+                    if let Some(gas) = &gas {
+                        ctx.gas = gas.prices(state, intent.market);
+                    }
+                    Ok(build(&Overlay::new(state), intent, bounds, &ctx)?)
+                })?;
                 transactions(&self.rpc, source, intent, &built, &self.resets).await
             }
-            Mode::Thin { backend } => {
-                let built = backend
-                    .build_at(intent, bounds, min_block)
-                    .await
-                    .map_err(|e| not_synced(e, min_block))?;
-                built.transactions.ok_or(SdkError::Preview {
-                    missing: built.missing,
-                })
-            }
+            Mode::Thin { backend } => Ok(backend
+                .build(intent, bounds, min_block)
+                .await
+                .map_err(|e| refused(e, min_block))?
+                .transactions),
         }
+    }
+
+    /// The chain's gas price now, read on the client's node, with what prices it in a token; none when the node gives
+    /// none, which leaves a take to go by price alone (TRANSACTIONS 3, "Without a gas price").
+    async fn chain_gas(&self, options: &ThickOptions) -> Option<ChainGas> {
+        Some(ChainGas {
+            wei_per_gas: self.rpc.gas_price().await.ok()?,
+            weth: self.config.weth,
+            usd: options
+                .usd
+                .clone()
+                .unwrap_or_else(|| usd_settings(self.config.chain_id)),
+        })
     }
 
     /// Reads the facts on the SDK's own node at its latest block, then checks, simulates, reserves, signs and sends
@@ -231,9 +246,51 @@ impl Client {
 /// The backend's answer to a build from a view below its `minBlock` (BACKEND_API 1.5): `409`, `-1007`.
 const NOT_SYNCED: (u16, i64) = (409, -1007);
 
-/// A build's failure, the backend's `409 not_synced` to a build asked at `min_block` as [`SdkError::NotSynced`], the
-/// view's block its `details.syncedBlock` (BACKEND_API 1.4, 1.5); any other as it is.
-fn not_synced(error: BackendError, min_block: Option<u64>) -> SdkError {
+/// The chain's gas price as the client's node gives it, and what prices it in a token.
+struct ChainGas {
+    wei_per_gas: u128,
+    weth: Option<TokenId>,
+    usd: UsdSettings,
+}
+
+impl ChainGas {
+    /// The gas prices of a take on `market`.
+    fn prices(&self, state: &DeploymentState, market: MarketId) -> GasPrices {
+        gas::prices(state, market, self.wei_per_gas, (self.weth, &self.usd))
+    }
+}
+
+/// Whether a build picks its orders with gas counted: an `IOC` or `FOK` take, the router's or the book's; a crossing
+/// `LIMIT GTC` goes by price alone, and every other request takes nothing (TRANSACTIONS 3, "Which takes").
+fn weighs_gas(intent: &Intent) -> bool {
+    matches!(
+        intent.row(),
+        Ok(Row::RouterSwap { .. } | Row::BookTake { .. })
+    )
+}
+
+/// Reads the followed state under one lock with its view, refusing one below `min_block` when given (BACKEND_API 1.4).
+fn read_at<R>(
+    source: &IndexerSource,
+    min_block: Option<u64>,
+    f: impl FnOnce(&DeploymentState, View) -> Result<R, SdkError>,
+) -> Result<R, SdkError> {
+    source.read_view(|state, view| match min_block {
+        Some(min_block) if view.block < min_block => Err(SdkError::NotSynced {
+            view: view.block,
+            min_block,
+        }),
+        _ => f(state, view),
+    })?
+}
+
+/// A quote's or a build's failure as both modes say it (BACKEND_API 1.4, 1.5): the backend's refusal of a build without
+/// a bound its request requires as [`SdkError::MissingBounds`], its `409 not_synced` to a request at `min_block` as
+/// [`SdkError::NotSynced`], the view's block its `details.syncedBlock`; any other as it is.
+fn refused(error: BackendError, min_block: Option<u64>) -> SdkError {
+    if let Some(missing) = error.missing() {
+        return SdkError::MissingBounds { missing };
+    }
     if let (
         Some(min_block),
         BackendError::Api {
@@ -325,9 +382,9 @@ pub fn with_approvals(
 
 /// A token of `market` as the followed state holds it: its address, and whether it is the market's base token.
 pub fn token_of(
-    state: &olobook_core::state::DeploymentState,
-    market: olobook_core::protocol::ids::MarketId,
-    token: olobook_core::protocol::ids::TokenId,
+    state: &DeploymentState,
+    market: MarketId,
+    token: TokenId,
 ) -> Option<(Address, bool)> {
     let book = state.book();
     // A deposit's or a withdrawal's market is none: its one token is no market's base.

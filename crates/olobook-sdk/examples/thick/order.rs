@@ -107,7 +107,7 @@ pub(crate) async fn run(
     println!(
         "market #{id}: LIMIT_MAKER bid of {quantity} base wei at tick {tick} (best bid {best}) from {from}"
     );
-    let txs = client.prepare(&intent, &bounds).await?;
+    let txs = client.prepare(&intent, &bounds, None).await?;
     for tx in &txs {
         println!(
             "  {:?} to {} value {}, {} bytes of data",

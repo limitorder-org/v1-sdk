@@ -55,8 +55,13 @@ fn frames_read_as_replies_events_or_nothing() {
         (-1100, "too many", 400)
     );
     assert_eq!(
-        (status_of(-1121), status_of(-1007), status_of(-9)),
-        (404, 409, 0)
+        (
+            status_of(-1121),
+            status_of(-1007),
+            status_of(-2020),
+            status_of(-9)
+        ),
+        (404, 409, 400, 0)
     );
     let view = r#"{"generation":1,"block":9,"hash":"0x0000000000000000000000000000000000000000000000000000000000000009","time":9000}"#;
     let rollback = format!(
@@ -99,11 +104,10 @@ fn message(stream: &str, data: &Value) -> String {
 }
 
 /// Spec: BACKEND_API 6 (`@depth@crossing`, as `@depth` with crossing orders; `@depth`'s `{ bids, asks, jitBids,
-/// jitAsks }`; `@trade`'s row of `trades` with `taker` and `version`; `@user`'s `{ orders, account, trades,
-/// tradesComplete }`, `trades` `myTrades`' rows, null with `tradesComplete` false when unread), 1.1 (none where a
-/// backend that predates them leaves them out)
+/// jitAsks }`; `@trade`'s row of `trades` with `takerOwner`; `@user`'s `{ orders, account, trades, tradesComplete }`,
+/// `trades` `myTrades`' rows, null with `tradesComplete` false when unread)
 #[test]
-fn the_fields_v1_added_read_into_their_events() {
+fn a_streams_data_reads_into_its_event() {
     let levels =
         json!({ "bids": [], "asks": [], "jitBids": [["1.0", 26_250_010, "5"]], "jitAsks": [] });
     let Frame::Event(Ok(StreamEvent::Depth {
@@ -116,15 +120,22 @@ fn the_fields_v1_added_read_into_their_events() {
         panic!("not a depth event")
     };
     assert_eq!((market, crossing), (MarketId(7), true));
-    assert_eq!(depth.jit_bids.map(|l| l.len()), Some(1));
-    let fill = json!({ "id": "9.0.0", "price": null, "tick": 26_250_010, "base": "5", "quote": "12", "time": 9000,
-                       "isBuyerMaker": true, "tx": format!("0x{:064x}", 9), "taker": format!("0x{:040x}", 0xcc),
-                       "version": 2 });
+    assert_eq!((depth.jit_bids.len(), depth.jit_asks.len()), (1, 0));
+    let fill = json!({ "id": "9.0.0", "marketId": 7, "price": null, "tick": 26_250_010, "base": "5", "quote": "12",
+                       "time": 9000, "isBuyerMaker": true, "tx": format!("0x{:064x}", 9),
+                       "takerOwner": format!("0x{:040x}", 0xcc), "maker": format!("0x{:040x}", 0xdd),
+                       "makerOwner": format!("0x{:040x}", 0xd0), "rebate": "1", "version": 2 });
     let Frame::Event(Ok(StreamEvent::Trade { trade, .. })) = frame(&message("7@trade", &fill))
     else {
         panic!("not a trade event")
     };
-    assert_eq!(trade.version, Some(VersionNo(2)));
+    assert_eq!(
+        (trade.taker_owner, trade.version),
+        (
+            address!("00000000000000000000000000000000000000cc"),
+            VersionNo(2)
+        )
+    );
     let take = json!({ "id": "9.1", "isMaker": false, "isBuyer": true, "marketId": 7, "averagePrice": null,
                        "firstPrice": null, "firstTick": 26_250_010, "lastPrice": null, "lastTick": 26_250_010,
                        "base": "5", "quote": "12", "fee": "1", "time": 9000, "tx": format!("0x{:064x}", 9),
@@ -141,12 +152,14 @@ fn the_fields_v1_added_read_into_their_events() {
     let user = |trades: Value, complete: Value| json!({ "orders": null, "account": null, "trades": trades, "tradesComplete": complete });
     assert_eq!(read(user(json!([take]), json!(true))), (Some(1), true));
     assert_eq!(read(user(json!(null), json!(false))), (None, false));
-    assert_eq!(
-        read(json!({ "orders": [], "account": null })),
-        (None, false)
-    );
-    let Frame::Event(Err(error)) = frame(&message(wallet, &user(json!([{}]), json!(true)))) else {
-        panic!("read")
+    let refused = |data: &Value| match frame(&message(wallet, data)) {
+        Frame::Event(Err(error)) => error.field,
+        _ => panic!("read"),
     };
-    assert_eq!(error.field, "isMaker");
+    assert_eq!(refused(&user(json!([{}]), json!(true))), "isMaker");
+    for field in ["orders", "account", "trades", "tradesComplete"] {
+        let mut without = user(json!(null), json!(false));
+        without.as_object_mut().unwrap().remove(field);
+        assert_eq!(refused(&without), field);
+    }
 }

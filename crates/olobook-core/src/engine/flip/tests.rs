@@ -418,6 +418,46 @@ fn a_pair_of_an_older_version_moves_into_the_current_one() {
     assert!(!view.was_flipped(strategy(), 1));
 }
 
+/// Spec: OLO_ROUTER "Flips" (a flip that reverts is skipped: what it did before it reverted is undone, and nothing that
+/// earlier flips and takes did); BROKER_HOSTING "The pair's version, and its move" (`_movePair` cancels both legs,
+/// then rests them: a seat without place refuses the first rest)
+#[test]
+fn a_flip_that_reverts_part_way_leaves_the_view_as_it_was() {
+    let mut chain = hosted(8 | 4 | 2);
+    fee_changed(&mut chain);
+    buy_ask(&mut chain, 2, 1_000_000);
+    let mut view = Overlay::new(&chain.state);
+    let tag = ConfigWord::decode(view.config_word(v(1)).unwrap()).tag();
+    // What the view already holds: a rested order, filled in part, another's binding and another pair flipped.
+    let order = SimOrder {
+        maker: bob(),
+        owner: bob(),
+        is_bid: true,
+        tick: Tick(P1),
+        q: 0,
+        open: 500,
+    };
+    view.rest_pool(at(2, 9), order);
+    view.fill_pool(at(2, 9), order, 200);
+    view.bind(strategy(), at(2, 9), 4);
+    view.mark_flipped(strategy(), 4);
+    let read = |view: &Overlay<'_>| {
+        let keys = [at(1, 1), at(1, 2), at(2, 1), at(2, 2), at(2, 9)];
+        let entries = keys.map(|k| {
+            let bound = view.binding(strategy(), k);
+            (view.pool(k), view.pool_unclaimed(k), bound, view.busy(k))
+        });
+        let flipped = [1, 4].map(|pair| view.was_flipped(strategy(), pair));
+        (entries, flipped, view.rested().collect::<Vec<_>>())
+    };
+    let before = read(&view);
+    let c = view.config_word(v(2)).unwrap();
+    let now = chain.state.book().cursor().time;
+    let out = flip(&mut view, c, &call(tag, 3), now);
+    assert_eq!(out, Err(FlipRevert::NotOperator));
+    assert_eq!(read(&view), before);
+}
+
 /// Spec: BROKER_HOSTING "FlipStrategy" (FlipStrategy `flip`: `FlipDisabled`, `BadProbes` past 15, `_checkCurrent`'s
 /// `UnknownMarket` for a C that is not the market's current one; the clone's checks: paused, the seat expired; each
 /// revert leaves the view as it was); OLO_ROUTER "Flips" (the router skips a flip that reverts)

@@ -1,14 +1,15 @@
 //! USD prices (ALGORITHMS.md 4), worked out by hand: market 1 is X/S with X token 1 and the stablecoin S token 2,
 //! both of 6 decimals; P099, P1 and P101 are P = 0.99, 1 and 1.01.
 
-use alloy_primitives::Address;
+use alloy_primitives::{Address, U256};
 use num_bigint::{BigInt, BigUint};
 use std::collections::BTreeSet;
 
 use super::*;
 use crate::derived::fixtures::*;
-use crate::protocol::ids::{MarketId, TokenId};
+use crate::protocol::ids::{MarketId, Slot, TokenId, VersionNo};
 use crate::state::test_support::logs::*;
+use crate::state::test_support::set_opens_for_test;
 
 fn r(num: i64, den: u64) -> Rational {
     Rational::new(BigInt::from(num), BigUint::from(den)).unwrap()
@@ -231,4 +232,37 @@ fn a_stablecoin_of_unknown_decimals_is_no_candidate_even_at_a_floor_of_0() {
         }
     );
     assert_eq!(x.per_wei, r(15, 10_000_000));
+}
+
+/// Spec: ALGORITHMS 1.1, 4 (step 3: a side's value is exact, whatever its size: two bids and two asks of 2^255 at P = 1
+/// are 2^256 S wei a side, a depth of 2^256 / 10^6 USD; step 5: M = 1)
+#[test]
+fn a_depth_past_256_bits_is_exact() {
+    let mut chain = listed();
+    let subs = [
+        (0, P1, 0, 1, true),
+        (1, P1, 0, 1, true),
+        (2, P1, 0, 1, false),
+        (3, P1, 0, 1, false),
+    ];
+    let bases = settlement_word(&[(0, 1), (1, 1), (2, 1), (3, 1)]);
+    let post = batch_updated(
+        alice(),
+        batch_packed(0, 0b1111, 3, 1, 1),
+        main_word(&subs),
+        bases,
+    );
+    chain.ok(&[vec![post]]);
+    let key = (MarketId(1), VersionNo(1), alice(), Slot(3));
+    set_opens_for_test(&mut chain.state, key, [Some(U256::from(1u8) << 255); 4]);
+    let x = usd_price(&chain.state, TokenId(1), &settings(1_000))
+        .unwrap()
+        .unwrap();
+    let side = BigInt::from(BigUint::from(2u8).pow(256));
+    let depth = Rational::new(side, BigUint::from(1_000_000u32)).unwrap();
+    let source = UsdSource::Market {
+        market: MarketId(1),
+        depth,
+    };
+    assert_eq!((x.per_wei, x.source), (r(1, 1_000_000), source));
 }

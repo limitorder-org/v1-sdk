@@ -4,18 +4,18 @@ use olobook_core::engine::build::BuildError;
 
 use super::*;
 
-/// Spec: TRANSACTIONS 1 (a build without a bound its request requires is a preview only); BACKEND_API 3.6 (`missing`:
-/// every bound it lacks, in TRANSACTIONS 1's order): a thick build's preview is the SDK's preview, as a thin one's is,
-/// its bounds in the core's order; every other refusal of the build rules stays theirs
+/// Spec: BACKEND_API 3.6 ("A bound left out": a build without a bound its request requires builds nothing, and names
+/// every bound it lacks in `missing`, in TRANSACTIONS 1's order): a thick build's refusal is the SDK's own error, as a
+/// thin one's is, its bounds in the core's order; every other refusal of the build rules stays theirs
 #[test]
-fn a_thick_preview_is_the_sdks_preview() {
-    let preview = SdkError::from(BuildError::Preview {
+fn a_thick_build_without_its_bounds_is_the_sdks_error() {
+    let lacking = SdkError::from(BuildError::MissingBounds {
         missing: vec!["limitTick", "maxIn", "minOut", "maxExtraOut", "version"],
     });
     assert!(
-        matches!(&preview, SdkError::Preview { missing }
+        matches!(&lacking, SdkError::MissingBounds { missing }
             if missing == &["limitTick", "maxIn", "minOut", "maxExtraOut", "version"]),
-        "{preview:?}"
+        "{lacking:?}"
     );
     let other = SdkError::from(BuildError::NothingToDo);
     assert!(

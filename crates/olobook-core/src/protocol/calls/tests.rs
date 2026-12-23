@@ -344,6 +344,34 @@ fn every_router_call_reads_back() {
     );
 }
 
+/// Spec: BACKEND_API 3.7 ("Changing the amounts at run time": the 32 bytes at `amountsOffset`, 68 in `swap` and 4 in
+/// `swapRoute`, are the least output in the upper 16 and `amountIn` in the lower 16, each big-endian); OLO_ROUTER
+/// "Interface" (`amounts`)
+#[test]
+fn a_router_calls_amounts_are_the_word_at_their_offset() {
+    let route = RouterCall::SwapRoute {
+        amounts: swap().amounts,
+        dest: swap().dest,
+        hops: Vec::new(),
+    };
+    for (call, offset) in [(RouterCall::Swap(swap()), 68), (route, 4)] {
+        assert_eq!(
+            (call.amounts(), call.amounts_offset()),
+            (swap().amounts, offset)
+        );
+        let other = Amounts {
+            amount_in: U256::from(7u8),
+            amount_out: U256::from(9u8),
+        };
+        let mut data = encode_call(&Call::Router(call.clone())).unwrap();
+        let mut word = [0u8; 32];
+        (word[15], word[31]) = (9, 7);
+        data[offset..offset + 32].copy_from_slice(&word);
+        let written = encode_call(&Call::Router(call.with_amounts(other))).unwrap();
+        assert_eq!(data, written);
+    }
+}
+
 /// The book calls' market operations.
 fn market_ops() -> Vec<MarketOp> {
     book_calls()
@@ -359,8 +387,8 @@ fn market_ops() -> Vec<MarketOp> {
         .collect()
 }
 
-/// Spec: IBROKER (place, amend, cancel and claim with a Settlement, claimToPlace, take, takeThenRest, manageBatch with a
-/// Settlement, runBulk, depositToBook, withdraw); TRANSACTIONS 2 (through a Broker clone)
+/// Spec: IBROKER (place, amend, cancel and claim with a Settlement, claimToPlace, take, takeThenRest, manageBatch with
+/// a Settlement, runBulk, depositToBook, withdraw); TRANSACTIONS 2 (through a Broker clone)
 #[test]
 fn every_broker_call_reads_back() {
     let ops = market_ops();

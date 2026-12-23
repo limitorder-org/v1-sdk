@@ -331,3 +331,57 @@ fn a_hostings_value_counts_the_clones_records_alone_flip_pending_ones_included()
         Some(u(1_954_060))
     );
 }
+
+/// Spec: ALGORITHMS 11.1 (with an ask of 1 at the grid's top alone, M = 999,999 × 10^30: a base balance of 2^136 makes
+/// a value of (2^136 + 1) × M, one of 2^137 a value past 256 bits, unknown), 11.2, 11.3 (a deposit worth more than 256
+/// bits has no value, so the PnL is unknown; one of 2^136 has: 2^136 × M)
+#[test]
+fn a_value_past_256_bits_is_unknown() {
+    let m = U256::from(999_999u32) * U256::from(10u8).pow(U256::from(30u8));
+    for (exp, fits) in [(136, true), (137, false)] {
+        let amount = U256::from(1u8) << exp;
+        let mut chain = listed();
+        with_clone(&mut chain);
+        place(&mut chain, clone(), 66_599_999, false, 1, 1);
+        let deposit = [&[0u8, 5, 0, 0, 0, 1][..], &[0; 16]].concat();
+        let tx = vec![
+            by(book(), ops(clone(), &deposit)),
+            by(base_token(), transfer_of(owner(), book(), amount)),
+        ];
+        chain.block_from(&[tx]).unwrap();
+        let read = |token, balance| BalanceRead {
+            owner: clone(),
+            token_id: TokenId(token),
+            balance,
+        };
+        chain
+            .state
+            .set_balances(&[read(1, amount), read(2, U256::ZERO)])
+            .unwrap();
+        let value = hosting_value(&chain.state, clone()).unwrap();
+        assert_eq!(value, fits.then(|| (amount + u(1)) * m));
+        let pnl = hosting_pnl(&chain.state, clone(), Some(u(5)), false).unwrap();
+        let deposited = BigInt::from(big(amount)) * BigInt::from(big(m));
+        assert_eq!(pnl, fits.then(|| BigInt::from(5) - deposited));
+    }
+}
+
+/// Spec: ALGORITHMS 11.1 (`floor(claimable in base × M)` once over the clone's claims: two bids at P1 sold 3 each, with
+/// an ask at P2 making M = 1.5, claim floor(6 × 1.5) = 9, not 2 × floor(4.5); each claim's part of its fee, 0, the bids'
+/// open 97 each at P1 and the ask's floor(10 × 1.5) = 15: 9 + 194 + 15)
+#[test]
+fn the_base_claims_are_valued_together() {
+    let mut chain = listed();
+    with_clone(&mut chain);
+    place(&mut chain, clone(), P1, true, 100, 1);
+    place(&mut chain, clone(), P1, true, 100, 2);
+    place(&mut chain, clone(), P2, false, 10, 3);
+    // A sell of 3 at P = 1: quote 3, fee ceil(0.0009) = 1.
+    take(&mut chain, bob(), false, 1, 3, 3, 1);
+    take(&mut chain, bob(), false, 2, 3, 3, 1);
+    read_all(&mut chain, |_| 0);
+    assert_eq!(
+        hosting_value(&chain.state, clone()).unwrap(),
+        Some(u(9 + 194 + 15))
+    );
+}

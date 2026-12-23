@@ -76,10 +76,12 @@ pub(crate) async fn run(
                 ),
                 SourceEvent::Rollback { to_block, .. } => println!("rolled back to block {to_block}"),
                 SourceEvent::Finalized { block } => println!("finalized up to block {block}"),
-                SourceEvent::Reloading { generation } => println!("reloading (generation {generation} still read)"),
+                SourceEvent::Reloading { block, reason, .. } => println!("reloading, block {block} still read: {reason}"),
                 SourceEvent::Reloaded { generation, block } => {
                     println!("reloaded: generation {generation} at block {block}; drop what was derived before");
                 }
+                // An event a later version adds.
+                _ => {}
             },
             update = depth.next() => {
                 let update = update?;

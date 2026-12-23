@@ -506,7 +506,7 @@ fn the_unwrap_bit_is_the_users() {
         ..recipe_swap()
     };
     let wants = Intent {
-        unwrap_out: true,
+        native_out: true,
         ..market()
     };
     let txs = swap_txs(unwrap);
@@ -665,4 +665,57 @@ fn a_hard_min_out_on_a_fee_on_transfer_output_is_not_signed() {
         ..take_bounds()
     };
     assert!(verify_response(&market(), &none_held, &flagged(1), &txs).is_ok());
+}
+
+/// Spec: TRANSACTIONS 5 (check 8: all ones only when the user asked for unlimited)
+#[test]
+fn an_unlimited_approve_nobody_asked_for_is_not_signed() {
+    let main = swap_txs(recipe_swap()).pop().unwrap();
+    assert_eq!(
+        check(
+            &market(),
+            &take_bounds(),
+            &[approve(QUOTE, ROUTER, U256::MAX), main]
+        ),
+        Err(Refusal::Approval("amount"))
+    );
+}
+
+/// Spec: TRANSACTIONS 5 (check 7: the unwrap bit is set only on WETH out; check 3: native ETH in stands for WETH alone)
+#[test]
+fn native_eth_stands_for_weth_alone() {
+    let out = Intent {
+        native_out: true,
+        ..market()
+    };
+    let unwrap = Swap {
+        dest: Dest {
+            unwrap: true,
+            ..recipe_swap().dest
+        },
+        ..recipe_swap()
+    };
+    let paid = Intent {
+        native_in: true,
+        ..market()
+    };
+    let mut main = tx(
+        TxKind::Main,
+        ROUTER,
+        &Call::Router(RouterCall::Swap(recipe_swap())),
+    );
+    main.value = u(2_700_000);
+    // The recipe buys token 1 with token 2.
+    for weth in [None, Some(TokenId(2))] {
+        let f = Facts { weth, ..facts() };
+        assert_eq!(
+            verify_response(&out, &take_bounds(), &f, &swap_txs(unwrap.clone())),
+            Err(Refusal::Unwrap)
+        );
+    }
+    for weth in [None, Some(TokenId(1))] {
+        let f = Facts { weth, ..facts() };
+        let r = verify_response(&paid, &take_bounds(), &f, std::slice::from_ref(&main));
+        assert_eq!(r, Err(Refusal::Unverifiable("native input")));
+    }
 }

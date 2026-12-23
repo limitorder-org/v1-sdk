@@ -18,6 +18,7 @@ use crate::rpc::{BlockRef, Rpc};
 /// A chain's contracts as a backend lists them, checked on the caller's node: discovery only, for the caller to compare
 /// with the published addresses and write into its own configuration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct DiscoveredContracts {
     /// The chain.
     pub chain_id: u64,

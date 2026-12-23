@@ -5,7 +5,7 @@
 
 use alloy_primitives::U256;
 
-use crate::protocol::amount::div_rem;
+use crate::protocol::amount::{div_rem, div_wide, mul_wide, narrow, widen};
 use crate::protocol::error::ArithmeticError;
 use crate::protocol::grid::{fee_down, quote_down};
 use crate::protocol::ids::Tick;
@@ -79,7 +79,8 @@ pub(crate) fn refund_of(open: U256, tick: Tick, is_bid: bool) -> Result<U256, Ar
 }
 
 /// `split(part, fee)` (ALGORITHMS.md 6.1): each sub-order's share of the call's maker part, by fee, flooring, the
-/// remainder to the largest fees first, never above a sub-order's own fee.
+/// remainder to the largest fees first, never above a sub-order's own fee. `part × fee_i` is taken in 512 bits: the
+/// split is exact whatever the fees (1.1).
 pub(crate) fn split(part: U256, fees: [U256; 4]) -> Result<[U256; 4], ArithmeticError> {
     let total = fees
         .iter()
@@ -89,12 +90,8 @@ pub(crate) fn split(part: U256, fees: [U256; 4]) -> Result<[U256; 4], Arithmetic
         return Ok(parts);
     }
     for (share, fee) in parts.iter_mut().zip(fees) {
-        let product = part.checked_mul(fee).ok_or(ArithmeticError {
-            op: "maker part split",
-        })?;
-        *share = product.checked_div(total).ok_or(ArithmeticError {
-            op: "maker part split",
-        })?;
+        let (floor, _) = div_wide(mul_wide(widen(part), widen(fee))?, widen(total))?;
+        *share = narrow(floor, "maker part split")?;
     }
     let given = parts.iter().try_fold(U256::ZERO, |sum, share| {
         add(sum, *share, "maker part split")
@@ -165,6 +162,23 @@ mod tests {
         assert_eq!(
             split(U256::ZERO, fees([0, 0, 0, 0])),
             Ok(fees([0, 0, 0, 0]))
+        );
+    }
+
+    /// Spec: ALGORITHMS 6.1, 1.1 (exact whatever the fees: of 10^70 + 5, 2 × 10^70 + 3 and 7 at a 75 % share, F =
+    /// 3 × 10^70 + 15 and part = 225 × 10^68 + 11, each product past 256 bits; the floors 75 × 10^68 + 3, 15 × 10^69 + 2
+    /// and 5 leave 1, which goes to the largest fee)
+    #[test]
+    fn split_is_exact_past_256_bits() {
+        let of = |n: u32, exp: u32, more: u32| {
+            U256::from(n) * U256::from(10u8).pow(U256::from(exp)) + U256::from(more)
+        };
+        let given = [of(1, 70, 5), of(2, 70, 3), of(7, 0, 0), U256::ZERO];
+        let part = of(225, 68, 11);
+        assert_eq!(call_part(given, 7_500), Ok((of(3, 70, 15), part)));
+        assert_eq!(
+            split(part, given),
+            Ok([of(75, 68, 3), of(15, 69, 3), of(5, 0, 0), U256::ZERO])
         );
     }
 }

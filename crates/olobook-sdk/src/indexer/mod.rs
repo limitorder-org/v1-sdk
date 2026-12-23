@@ -9,6 +9,7 @@ pub mod types;
 
 pub use client::{IndexerClient, Timeouts};
 pub use source::{
-    HashCheck, IndexerHead, IndexerOptions, IndexerSource, SourceEvent, SourceStatus, View,
+    HashCheck, IndexerHead, IndexerOptions, IndexerSource, ReloadReason, SourceEvent, SourceStatus,
+    View,
 };
 pub use types::ServiceStatus;

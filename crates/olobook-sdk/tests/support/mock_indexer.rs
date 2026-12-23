@@ -5,9 +5,12 @@
 //! `/events` page refused 410. Another book can be listed first on the same chain, both then at `{chainId}:{book}` paths (IS API 1.7, 2.1), the
 //! other's never served. And it can leave a request unanswered: a snapshot after the first, a stream's handshake, or a
 //! stream after some blocks, its connection held open. A test can close every stream open with a code of its choice
-//! (`Mock::closing`).
+//! (`Mock::closing`), give a block's message its tokens (`Mock::tokens`), each at its own address in the registry unless
+//! the test names another, its size in bytes (`Mock::padded`) and a message after it (`Mock::after`), each said again
+//! every time the block is, and have every snapshot but the first taken after a later block, as a service that goes on
+//! serves it (`Mock::devnet_then`).
 
-use alloy_primitives::{B256, U256};
+use alloy_primitives::{Address, B256, U256};
 use axum::Router;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
@@ -15,9 +18,9 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use olobook_conformance::{Block, OracleHash, blocks, initial_state, meta, oracle_hashes};
-use olobook_core::state::BlockInput;
 use olobook_core::state::snapshot::Carries;
-use olobook_sdk::indexer::{IndexerClient, IndexerOptions, IndexerSource, SourceEvent};
+use olobook_core::state::{BlockInput, DeploymentState};
+use olobook_sdk::indexer::{IndexerClient, IndexerOptions, IndexerSource};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -38,6 +41,26 @@ pub(crate) enum Fault {
     /// On the first stream: wait a moment, move to the next generation, and close with 4410; from then on every
     /// snapshot and `/events` answer is 300 ms slow, so a reload takes a while, and the next snapshot fails once.
     NewGeneration,
+}
+
+/// A snapshot as the service serves it: its file, the block it is taken after, and its book and full hashes.
+struct Snapshot {
+    file: Vec<u8>,
+    block: (u64, B256),
+    hashes: (U256, U256),
+}
+
+impl Snapshot {
+    /// The snapshot of `state` after `block`, compressed as the service's is.
+    fn of(state: &DeploymentState, block: &Block) -> Self {
+        let file = state.export_snapshot(&Carries::default()).unwrap();
+        let hashes = state.hashes();
+        Self {
+            file: zstd::stream::encode_all(file.as_slice(), 3).unwrap(),
+            block: (block.number, block.hash),
+            hashes: (hashes.book, hashes.full),
+        }
+    }
 }
 
 /// The mock's data and counters.
@@ -63,14 +86,29 @@ pub(crate) struct Mock {
     pub(crate) hung_handshakes: AtomicU64,
     /// The first stream sends this many blocks, then nothing, not even a heartbeat, its connection held open.
     pub(crate) silent_after: Mutex<Option<usize>>,
-    snapshot: Vec<u8>,
-    snapshot_block: (u64, B256),
-    snapshot_hashes: (U256, U256),
-    /// The served chain after the snapshot: (number, hash, BlockMessage).
+    snapshot: Snapshot,
+    /// Every snapshot served after the first; the first again if none.
+    later: Option<Snapshot>,
+    /// The served chain after the first snapshot: (number, hash, BlockMessage).
     chain: Vec<(u64, B256, Value)>,
     /// `/events` serves blocks up to this index of `chain` (exclusive); the stream the rest.
     events_until: usize,
     orphan: Option<Value>,
+    /// The registry's addresses after the last block, by token id.
+    registry: BTreeMap<u32, Address>,
+    /// The `tokens` of a block's message, on the stream and in `/events`: empty for a block not named here. One without
+    /// an `address` gets the registry's for its `tokenId`, zero where it has none.
+    pub(crate) tokens: Mutex<BTreeMap<u64, Value>>,
+    /// The orphan's `tokens`: empty unless set, their addresses as in `tokens`.
+    pub(crate) orphan_tokens: Mutex<Value>,
+    /// The size in bytes the stream gives a block's message, by a field of no meaning.
+    pub(crate) padded: Mutex<Option<(u64, usize)>>,
+    /// A text frame the stream sends right after a block's message.
+    pub(crate) after: Mutex<BTreeMap<u64, String>>,
+    /// Whether `/events` writes `"rollback": null`, as service v0.13.0 does; a later one has no such field.
+    pub(crate) writes_rollback: Mutex<bool>,
+    /// `/events` requests still to be answered with no block and a `next`.
+    pub(crate) empty_pages: AtomicU64,
     fault: Mutex<Option<Fault>>,
     pub(crate) snapshots: AtomicU64,
     pub(crate) streams: AtomicU64,
@@ -97,6 +135,12 @@ pub(crate) struct Mock {
 
 fn hex_word(v: U256) -> String {
     format!("0x{v:064x}")
+}
+
+/// The address of each token `state` holds, by its id.
+fn registry(state: &DeploymentState) -> BTreeMap<u32, Address> {
+    let tokens = state.book().tokens();
+    tokens.map(|(id, token)| (id.0, token.address)).collect()
 }
 
 fn message(block: &Block, book_hash: U256, full_hash: U256) -> Value {
@@ -138,12 +182,22 @@ impl Mock {
     /// devnet-full: the snapshot after line `snapshot_line` of `blocks.jsonl`, `/events` up to line `events_line`
     /// (exclusive), the stream after it; the orphan of the last block kept for a reorg.
     pub(crate) fn devnet(snapshot_line: usize, events_line: usize, fault: Fault) -> Arc<Self> {
+        Self::devnet_then(snapshot_line, None, events_line, fault)
+    }
+
+    /// [`Mock::devnet`], every snapshot but the first taken after line `later_line`.
+    pub(crate) fn devnet_then(
+        snapshot_line: usize,
+        later_line: Option<usize>,
+        events_line: usize,
+        fault: Fault,
+    ) -> Arc<Self> {
         let meta = meta("devnet-full").unwrap();
         let all = blocks("devnet-full", "blocks.jsonl").unwrap();
         let oracle = oracle_hashes("devnet-full", "ts-book-hashes.jsonl").unwrap();
         let mut state = initial_state(&meta);
         let mut chain = Vec::new();
-        let mut snapshot = (Vec::new(), (0, B256::ZERO), (U256::ZERO, U256::ZERO));
+        let (mut snapshot, mut later) = (None, None);
         for (i, (block, expected)) in all.iter().zip(&oracle).enumerate() {
             let input = BlockInput {
                 number: block.number,
@@ -158,13 +212,12 @@ impl Mock {
                 (block.number, expected.book_hash)
             );
             if i == snapshot_line {
-                let file = state.export_snapshot(&Carries::default()).unwrap();
-                snapshot = (
-                    zstd::stream::encode_all(file.as_slice(), 3).unwrap(),
-                    (block.number, block.hash),
-                    (out.hashes.book, out.hashes.full),
-                );
-            } else if i > snapshot_line {
+                snapshot = Some(Snapshot::of(&state, block));
+            }
+            if Some(i) == later_line {
+                later = Some(Snapshot::of(&state, block));
+            }
+            if i > snapshot_line {
                 chain.push((
                     block.number,
                     block.hash,
@@ -179,7 +232,8 @@ impl Mock {
             .first()
             .zip(orphan_hash.first())
             .map(|(b, h)| message(b, h.book_hash, U256::ZERO));
-        let last = chain.last().map_or(snapshot.1.0, |(n, _, _)| *n);
+        let snapshot = snapshot.unwrap();
+        let last = chain.last().map_or(snapshot.block.0, |(n, _, _)| *n);
         Arc::new(Self {
             chain_id: meta.chain_id,
             book: format!("{:#x}", meta.book),
@@ -193,12 +247,18 @@ impl Mock {
             snapshot_arrivals: Mutex::new(Vec::new()),
             hung_handshakes: AtomicU64::new(0),
             silent_after: Mutex::new(None),
-            snapshot: snapshot.0,
-            snapshot_block: snapshot.1,
-            snapshot_hashes: snapshot.2,
+            snapshot,
+            later,
             events_until: events_line.saturating_sub(snapshot_line + 1),
             chain,
             orphan,
+            registry: registry(&state),
+            tokens: Mutex::new(BTreeMap::new()),
+            orphan_tokens: Mutex::new(json!([])),
+            padded: Mutex::new(None),
+            after: Mutex::new(BTreeMap::new()),
+            writes_rollback: Mutex::new(true),
+            empty_pages: AtomicU64::new(0),
             fault: Mutex::new(Some(fault)),
             snapshots: AtomicU64::new(0),
             streams: AtomicU64::new(0),
@@ -260,7 +320,7 @@ impl Mock {
         let (block, hash) = self
             .chain
             .last()
-            .map_or(self.snapshot_block, |(n, h, _)| (*n, *h));
+            .map_or(self.snapshot.block, |(n, h, _)| (*n, *h));
         let block = self.meta_synced.lock().unwrap().unwrap_or(block);
         let head = self.meta_head.lock().unwrap().unwrap_or(block);
         let status = *self.meta_status.lock().unwrap();
@@ -275,13 +335,53 @@ impl Mock {
 
     /// Where `(after, hash)` stands in the served chain: the index of the next block, or none (`reload_snapshot`).
     fn position(&self, after: u64, hash: B256) -> Option<usize> {
-        if (after, hash) == self.snapshot_block {
+        if (after, hash) == self.snapshot.block {
             return Some(0);
         }
         self.chain
             .iter()
             .position(|(n, h, _)| (*n, *h) == (after, hash))
             .map(|i| i + 1)
+    }
+
+    /// The address of token `id` in the registry, zero where it has none.
+    pub(crate) fn address(&self, id: u32) -> Address {
+        self.registry.get(&id).copied().unwrap_or_default()
+    }
+
+    /// `tokens` as a test gave them, each without an address given its own.
+    fn addressed(&self, tokens: &Value) -> Value {
+        let mut tokens = tokens.clone();
+        for token in tokens.as_array_mut().unwrap() {
+            let id = u32::try_from(token["tokenId"].as_u64().unwrap()).unwrap();
+            if token.get("address").is_none() {
+                token["address"] = json!(self.address(id));
+            }
+        }
+        tokens
+    }
+
+    /// The message of the chain's block at index `i`, its tokens as the test gave them.
+    fn said(&self, i: usize) -> Value {
+        let (number, _, message) = &self.chain[i];
+        let mut message = message.clone();
+        if let Some(tokens) = self.tokens.lock().unwrap().get(number) {
+            message["tokens"] = self.addressed(tokens);
+        }
+        message
+    }
+
+    /// The text frame of a block's message, of the size the test gave it.
+    fn framed(&self, message: &Value) -> String {
+        let size = match *self.padded.lock().unwrap() {
+            Some((number, size)) if message["number"] == json!(number) => size,
+            _ => return message.to_string(),
+        };
+        let mut message = message.clone();
+        message["pad"] = json!("");
+        let pad = size - message.to_string().len();
+        message["pad"] = json!("x".repeat(pad));
+        message.to_string()
     }
 }
 
@@ -339,25 +439,25 @@ async fn snapshot(State(mock): State<Arc<Mock>>) -> Response {
         mock.failing.fetch_sub(1, Ordering::Relaxed);
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
-    mock.snapshots.fetch_add(1, Ordering::Relaxed);
+    let again = mock.snapshots.fetch_add(1, Ordering::Relaxed) > 0;
+    let served = (mock.later.as_ref())
+        .filter(|_| again)
+        .unwrap_or(&mock.snapshot);
     let mut headers = HeaderMap::new();
     let mut put = |name: &'static str, value: String| {
         headers.insert(name, HeaderValue::from_str(&value).unwrap());
     };
     put("x-olobook-generation", mock.generation().to_string());
-    put("x-olobook-block", mock.snapshot_block.0.to_string());
-    put(
-        "x-olobook-block-hash",
-        format!("{:#x}", mock.snapshot_block.1),
-    );
-    put("x-olobook-book-hash", hex_word(mock.snapshot_hashes.0));
-    put("x-olobook-full-hash", hex_word(mock.snapshot_hashes.1));
+    put("x-olobook-block", served.block.0.to_string());
+    put("x-olobook-block-hash", format!("{:#x}", served.block.1));
+    put("x-olobook-book-hash", hex_word(served.hashes.0));
+    put("x-olobook-full-hash", hex_word(served.hashes.1));
     put("x-olobook-format", "1".into());
     put(
         "x-olobook-reducer",
         olobook_core::REDUCER_VERSION.to_string(),
     );
-    (headers, mock.snapshot.clone()).into_response()
+    (headers, served.file.clone()).into_response()
 }
 
 async fn events(
@@ -376,13 +476,16 @@ async fn events(
         return gone();
     };
     let to = (from + limit).min(mock.events_until.max(from));
-    let blocks: Vec<Value> = mock.chain[from..to]
-        .iter()
-        .map(|(_, _, m)| m.clone())
-        .collect();
+    let blocks: Vec<Value> = (from..to).map(|i| mock.said(i)).collect();
     let next = (to < mock.events_until).then(|| mock.chain[to - 1].0);
-    axum::Json(json!({ "meta": mock.meta(), "rollback": null, "blocks": blocks, "next": next }))
-        .into_response()
+    let mut page = json!({ "meta": mock.meta(), "blocks": blocks, "next": next });
+    if take_one(&mock.empty_pages) {
+        (page["blocks"], page["next"]) = (json!([]), json!(after));
+    }
+    if *mock.writes_rollback.lock().unwrap() {
+        page["rollback"] = Value::Null;
+    }
+    axum::Json(page).into_response()
 }
 
 async fn stream(
@@ -436,20 +539,20 @@ async fn play(
     };
     let fault = mock.fault.lock().unwrap().take().unwrap_or(Fault::None);
     let silent_after = mock.silent_after.lock().unwrap().take();
-    let rest = &mock.chain[from..];
-    for (i, (_, _, msg)) in rest.iter().enumerate() {
+    for i in 0..mock.chain.len() - from {
         if silent_after == Some(i) {
             // Silent until the client goes: its frames read, none sent.
             while let Some(Ok(_)) = socket.recv().await {}
             return;
         }
-        let mut msg = msg.clone();
+        let mut msg = mock.said(from + i);
         let last = from + i + 1 == mock.chain.len();
         match fault {
             Fault::WrongHash if i == 0 => msg["bookHash"] = json!(hex_word(U256::from(1u8))),
             Fault::Close(code, n) if i == n => return close(&mut socket, code).await,
             Fault::Reorg if last => {
-                let orphan = mock.orphan.clone().unwrap();
+                let mut orphan = mock.orphan.clone().unwrap();
+                orphan["tokens"] = mock.addressed(&mock.orphan_tokens.lock().unwrap());
                 socket
                     .send(Message::Text(orphan.to_string().into()))
                     .await
@@ -464,12 +567,12 @@ async fn play(
             }
             _ => {}
         }
-        if socket
-            .send(Message::Text(msg.to_string().into()))
-            .await
-            .is_err()
-        {
-            return;
+        let number = mock.chain[from + i].0;
+        let after = mock.after.lock().unwrap().get(&number).cloned();
+        for text in [Some(mock.framed(&msg)), after].into_iter().flatten() {
+            if socket.send(Message::Text(text.into())).await.is_err() {
+                return;
+            }
         }
     }
     // Live: a heartbeat now and then until the client goes, or the test closes the stream.
@@ -573,14 +676,7 @@ pub(crate) async fn follow_with(
     tokio::time::timeout(Duration::from_secs(30), async {
         while !reached(&source) {
             match events.recv().await {
-                Ok(
-                    SourceEvent::Block { .. }
-                    | SourceEvent::Rollback { .. }
-                    | SourceEvent::Reloading { .. }
-                    | SourceEvent::Reloaded { .. }
-                    | SourceEvent::Finalized { .. },
-                ) => {}
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                 Err(e) => panic!("{e}"),
             }
         }

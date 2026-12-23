@@ -25,6 +25,7 @@ use mock_backend::{Backend, CHAIN};
 use olobook_conformance::meta;
 use olobook_core::engine::build::BuildError;
 use olobook_core::engine::overlay::Overlay;
+use olobook_core::engine::quote::TakeRequest;
 use olobook_core::protocol::calls::{Call, RouterCall, Swap, Target, decode_call, encode_call};
 use olobook_core::protocol::ids::{MarketId, Pos, Tick, TokenId, VersionNo};
 use olobook_core::protocol::intent::{ConfirmedBounds, Fixed, Funding};
@@ -37,7 +38,7 @@ use olobook_sdk::error::SdkError;
 use olobook_sdk::facts::{ChainConfig, read};
 use olobook_sdk::indexer::IndexerSource;
 use olobook_sdk::rpc::{BlockRef, Rpc};
-use olobook_sdk::trade::{Client, Mode, Seed, ThickOptions};
+use olobook_sdk::trade::{Client, Mode, QuoteMaker, Seed, ThickOptions};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -49,6 +50,11 @@ fn u(v: u64) -> U256 {
 
 /// The wallet that takes.
 const FROM: Address = address!("000000000000000000000000000000000000000c");
+/// The same wallet as a take's maker, through no clone.
+const MAKER: QuoteMaker = QuoteMaker {
+    from: FROM,
+    via: None,
+};
 /// The SDK's clock: the routers' deadlines are after it.
 const NOW: u64 = 1_000;
 
@@ -258,8 +264,9 @@ async fn thin_checks(
         fee_on_transfer: listed.iter().copied().collect(),
     };
     let client = Client::new(Mode::Thin { backend: api }, rpc, config);
-    let intent = client.taker().market(FROM, MARKET, fixed, Funding::Wallet);
-    let txs = client.prepare(&intent, bounds).await.unwrap();
+    let req = TakeRequest::new(MARKET, fixed, None);
+    let intent = client.taker().market(MAKER, &req, Funding::Wallet);
+    let txs = client.prepare(&intent, bounds, None).await.unwrap();
     let facts = read(
         client.rpc(),
         client.config(),
@@ -384,6 +391,7 @@ async fn thick(
         source: Arc::clone(&source),
         options: ThickOptions {
             seed: Seed::Fixed(1),
+            usd: None,
         },
     };
     (Client::new(mode, rpc, config), source, base, quote)
@@ -401,8 +409,9 @@ async fn builder_and_checks_alike(
 ) {
     let (client, source, base, quote) = thick(market, buy).await;
     let router = client.config().router;
-    let intent = client.taker().market(FROM, market, fixed, Funding::Wallet);
-    let built = client.prepare(&intent, &hard).await;
+    let req = TakeRequest::new(market, fixed, None);
+    let intent = client.taker().market(MAKER, &req, Funding::Wallet);
+    let built = client.prepare(&intent, &hard, None).await;
     assert!(
         matches!(
             built,
@@ -416,7 +425,7 @@ async fn builder_and_checks_alike(
         min_out: Some(U256::ZERO),
         ..hard
     };
-    let mut txs = client.prepare(&intent, &none_held).await.unwrap();
+    let mut txs = client.prepare(&intent, &none_held, None).await.unwrap();
     let main = txs.last_mut().unwrap();
     let Ok(Call::Router(RouterCall::Swap(mut swap))) = decode_call(Target::Router, &main.data)
     else {

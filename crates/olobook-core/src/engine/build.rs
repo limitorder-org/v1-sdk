@@ -1,31 +1,34 @@
 //! The build rules (TRANSACTIONS 1-4; BACKEND_API 3.1-3.6): an intent and the bounds the user confirmed become one main
-//! call, its value, the approval it needs, what the chain enforces of it and what the build only estimates. The entry
-//! is the one TRANSACTIONS 2's table allows for the intent's row (router `swap` for a wallet-funded take, the book's or
-//! the clone's entry otherwise), its settle flags those of the funding, and a hard constraint is met only by a bound
-//! the chain enforces: every bound the user confirmed is held, as TRANSACTIONS 1's table says the request reads it, to
-//! what the call built enforces (`protocol::enforce`, the same the checks before signing run on the calldata),
-//! otherwise `unenforceable`, naming it, or a preview without a bound the request requires; the approvals are what the
-//! call can spend of each token it pulls from the wallet. v1 builds and signs no permit entry and no `swapRoute`
-//! (TRANSACTIONS 3; 4, "No permits in v1"). An account's deposit and withdrawal are `account`'s (TRANSACTIONS 2,
-//! "Deposits and withdrawals").
+//! call, its value, the approval it needs, what the chain enforces of it and what the build only estimates: the take
+//! (`engine::estimate`), whether a limit order crosses, and the order a place would make. The entry is the one
+//! TRANSACTIONS 2's table allows for the intent's row (router `swap` for a wallet-funded take, or `swapRoute` of one
+//! hop when it carries flips; the book's or the clone's entry otherwise), its settle flags those of the funding, and a
+//! hard constraint is met only by a bound the chain enforces: every bound the user confirmed is held, as TRANSACTIONS
+//! 1's table says the request reads it, to what the call built enforces (`protocol::enforce`, the same the checks
+//! before signing run on the calldata), otherwise `unenforceable`, naming it, and a build without a bound the request
+//! requires is refused, naming every one it lacks; a take picked with gas counted that misses one gives way to the take
+//! by price alone, so that only the best prices can fail it (TRANSACTIONS 3, "When gas moves"); the approvals are what
+//! the call can spend of each token it pulls from the wallet. v1 builds and signs no permit entry and no other
+//! `swapRoute` (TRANSACTIONS 3; 4, "No permits in v1"). An account's deposit and withdrawal are `account`'s
+//! (TRANSACTIONS 2, "Deposits and withdrawals").
 
 use alloy_primitives::{Address, U256};
 use std::collections::BTreeSet;
 
 use crate::engine::error::EngineError;
+use crate::engine::estimate::EstimatedTake;
+use crate::engine::gas::GasPrices;
 use crate::engine::ladder::LadderRequest;
 use crate::engine::overlay::Overlay;
-use crate::engine::quote::{Fixed, TakeQuote, TakeRequest, quote};
-use crate::engine::walk::TakeOutcome;
-use crate::protocol::calls::{Call, RouterCall, Swap};
-use crate::protocol::enforce::{self, Held, Mismatch, Spend, Underived};
-use crate::protocol::ids::{MarketId, Pos, Tick, TokenId, VersionNo};
+use crate::engine::quote::{MAX_FLIPS, TakeQuote, TakeRequest, quote_by_price, quote_version};
+use crate::protocol::calls::Call;
+use crate::protocol::enforce::{self, Held, Mismatch, Reads, Spend, Underived};
+use crate::protocol::ids::{MarketId, Tick, TokenId};
 use crate::protocol::intent::{
-    Action, Amount, ConfirmedBounds, Exact, Funding, Illegal, Intent, Row, Side,
+    Action, ConfirmedBounds, Fixed, Funding, Illegal, Intent, OrderRef, Row,
 };
 use crate::protocol::market_op::MarketOp;
-use crate::protocol::params::{Tag, TakeParams, mode};
-use crate::protocol::router_words::{Amounts, Dest};
+use crate::protocol::params::{TakeParams, mode};
 
 /// The SDK's configuration a build reads: the contracts, WETH, the tokens flagged for a fee on transfer, the seed of
 /// the position draws.
@@ -41,6 +44,9 @@ pub struct BuildContext {
     pub fee_on_transfer: BTreeSet<TokenId>,
     /// The seed of position draws (OLO_INDEXING 6; the core has no randomness).
     pub seed: u64,
+    /// What gas costs on the chain now, which every IOC and FOK take counts; none, by default, when it is not known
+    /// (TRANSACTIONS 3, "Picking orders").
+    pub gas: GasPrices,
 }
 
 /// A build that cannot be made. New refusals may come in a minor version: a caller's match keeps an arm for others.
@@ -56,16 +62,17 @@ pub enum BuildError {
         /// The constraint.
         constraint: &'static str,
     },
-    /// A build without a bound its request requires: a preview only (TRANSACTIONS 1; BACKEND_API 3.6, `missing`).
-    #[error("a preview: {missing:?} not confirmed")]
-    Preview {
+    /// A build without a bound its request requires (TRANSACTIONS 1; BACKEND_API 3.6, "A bound left out": -1100,
+    /// `details.missing`).
+    #[error("{missing:?} not confirmed")]
+    MissingBounds {
         /// Every bound missing, in TRANSACTIONS 1's order (`limitTick`, `maxIn`, `minOut`, the rounding bound, then
         /// `version`), or a ladder's `mask`.
         missing: Vec<&'static str>,
     },
-    /// A request that needs two main transactions (-1100: one build is one order): a ladder that changes some sub-orders
-    /// and drops others, the drops cancelled first, or one of a slot that rests in an older version, its sub-orders
-    /// there cancelled first, each by its own cancel (TRANSACTIONS 3, "Ladders").
+    /// A request that needs two main transactions (-1100: one build is one order): a ladder that changes some
+    /// sub-orders and drops others, the drops cancelled first, or one of a slot that rests in an older version, its
+    /// sub-orders there cancelled first, each by its own cancel (TRANSACTIONS 3, "Ladders").
     #[error("two transactions")]
     TwoTransactions,
     /// Nothing to cancel, amend or claim (-2011).
@@ -89,15 +96,6 @@ pub struct Enforced {
     pub deadline: Option<u64>,
 }
 
-/// What a build read at its view and the chain may have left by inclusion.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Estimated {
-    /// The take's fills and amounts on the view.
-    pub take: Option<TakeOutcome>,
-    /// The order's version and position where a place lands (not a promise, BACKEND_API 3.6).
-    pub expected: Option<(VersionNo, Pos)>,
-}
-
 /// The approval a build needs: `approve(spender, amount)` on the token (TRANSACTIONS 4). The allowance is the SDK's to
 /// read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -110,7 +108,8 @@ pub struct Need {
     pub amount: U256,
 }
 
-/// A build: the main call, where it goes, its value, its need, and what is enforced and estimated.
+/// A build: the main call, where it goes, its value, its need, what is enforced, and what the build read at its view,
+/// which the chain may have left by inclusion (BACKEND_API 3.6, `estimated`, `crosses`, `expectedOrder`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Build {
     /// The call.
@@ -123,16 +122,23 @@ pub struct Build {
     pub needs: Vec<Need>,
     /// What the chain enforces.
     pub enforced: Enforced,
-    /// What the build estimates.
-    pub estimated: Estimated,
+    /// The take on the view, after the flips it carries: for a crossing LIMIT GTC its take alone, not its rest; none
+    /// for a build that takes nothing.
+    pub estimated: Option<EstimatedTake>,
+    /// Whether a LIMIT GTC or a LIMIT_MAKER crosses at the view (TRANSACTIONS 3, "Crossing"), so false for every
+    /// LIMIT_MAKER built; none for any other build.
+    pub crosses: Option<bool>,
+    /// The order a place would make at the view, in the market's current version at the position picked (not a
+    /// promise); none for any other build.
+    pub expected_order: Option<OrderRef>,
 }
 
 fn unenforceable(constraint: &'static str) -> BuildError {
     BuildError::Unenforceable { constraint }
 }
 
-fn preview(bound: &'static str) -> BuildError {
-    BuildError::Preview {
+fn missing(bound: &'static str) -> BuildError {
+    BuildError::MissingBounds {
         missing: vec![bound],
     }
 }
@@ -147,42 +153,54 @@ fn tokens(view: &Overlay<'_>, market: MarketId) -> Result<(TokenId, TokenId), Bu
     Ok((m.base_id, m.quote_id))
 }
 
-/// A bound the build does not meet: a preview without one the request requires, else `unenforceable`, naming it.
+/// A bound the build does not meet: one the request requires and lacks, else `unenforceable`, naming it.
 fn mismatch(m: Mismatch) -> BuildError {
     match m {
-        Mismatch::Missing(missing) => BuildError::Preview { missing },
+        Mismatch::Missing(missing) => BuildError::MissingBounds { missing },
         Mismatch::Unenforceable(constraint) | Mismatch::Exceeded(constraint) => {
             unenforceable(constraint)
         }
     }
 }
 
-/// What an entry's plan builds: the main call, its target and value, its estimate, and for an amend of a pool order the
-/// order's side, which its params do not carry.
-struct Planned {
-    main: Call,
-    to: Address,
-    value: U256,
-    estimated: Estimated,
+/// What an entry's plan builds: the main call, its target and value, what it reads at the view (as [`Build`] has it),
+/// and for an amend of a pool order the order's side, which its params do not carry.
+pub(crate) struct Planned {
+    pub(crate) main: Call,
+    pub(crate) to: Address,
+    pub(crate) value: U256,
+    pub(crate) estimated: Option<EstimatedTake>,
+    crosses: Option<bool>,
+    expected_order: Option<OrderRef>,
     order_side: Option<bool>,
 }
 
 impl Planned {
-    fn of(main: Call, to: Address, estimated: Estimated) -> Self {
+    fn of(main: Call, to: Address) -> Self {
         Self {
             main,
             to,
             value: U256::ZERO,
-            estimated,
+            estimated: None,
+            crosses: None,
+            expected_order: None,
             order_side: None,
+        }
+    }
+
+    /// The call of a take, `estimated` on the view.
+    fn taking(main: Call, to: Address, estimated: EstimatedTake) -> Self {
+        Self {
+            estimated: Some(estimated),
+            ..Self::of(main, to)
         }
     }
 }
 
 /// The build of an intent under the bounds the user confirmed: the entry its row allows, planned at the view; then what
 /// the chain enforces of the call built, against every bound the user confirmed as the request reads it
-/// (`protocol::enforce`: missing, a preview; unread, past what the call enforces, or not bounded by it,
-/// `unenforceable`), and the approvals of what it pulls from the wallet.
+/// (`protocol::enforce`: missing; unread, past what the call enforces, or not bounded by it, `unenforceable`), and the
+/// approvals of what it pulls from the wallet.
 pub fn build(
     view: &Overlay<'_>,
     intent: &Intent,
@@ -190,25 +208,62 @@ pub fn build(
     ctx: &BuildContext,
 ) -> Result<Build, BuildError> {
     let row = intent.row()?;
-    let reads = enforce::reads(intent)?;
+    let reads = enforce::reads(intent, bounds)?;
     // A bound the request does not read is refused, and one it requires missed, before the request is planned.
     enforce::given(&reads, bounds).map_err(mismatch)?;
-    // A deadline at or before the view's block time: the router would revert it (`Expired`).
-    if bounds
-        .deadline
-        .is_some_and(|d| d <= view.state().book().cursor().time)
-    {
+    // The checks before signing hold a call to the number the user named, not that number to the limit.
+    if intent.max_flips.is_some_and(|most| most > MAX_FLIPS) {
+        return Err(BuildError::Illegal(Illegal {
+            parameter: "maxFlips",
+        }));
+    }
+    if past(view, bounds.deadline) {
         return Err(BuildError::Illegal(Illegal {
             parameter: "deadline",
         }));
     }
-    let planned = plan(view, intent, bounds, ctx, row)?;
+    let made = |picking| made(view, intent, bounds, ctx, (row, &reads), picking);
+    match made(Picking::Best) {
+        // The best prices alone can fail a bound: a take that misses one for the gas it saves gives way to them.
+        Err(BuildError::Unenforceable { .. } | BuildError::Engine(_))
+            if matches!(row, Row::RouterSwap { .. } | Row::BookTake { .. }) =>
+        {
+            made(Picking::ByPrice)
+        }
+        built => built,
+    }
+}
+
+/// Whether a deadline is at or before the view's block time: the router would revert the call (`Expired`).
+pub(crate) fn past(view: &Overlay<'_>, deadline: Option<u64>) -> bool {
+    deadline.is_some_and(|d| d <= view.state().book().cursor().time)
+}
+
+/// How a take's orders are picked (TRANSACTIONS 3, "Picking orders").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Picking {
+    /// The better of the take with gas counted and the one by price alone.
+    Best,
+    /// By price alone.
+    ByPrice,
+}
+
+/// The build of an intent whose bounds are given, a take's orders picked as `picking` says.
+fn made(
+    view: &Overlay<'_>,
+    intent: &Intent,
+    bounds: &ConfirmedBounds,
+    ctx: &BuildContext,
+    (row, reads): (Row, &Reads),
+    picking: Picking,
+) -> Result<Build, BuildError> {
+    let planned = plan(view, intent, bounds, ctx, row, picking)?;
     let held = enforce::enforced(&planned.main, planned.order_side).map_err(|e| match e {
         Underived::Arithmetic(e) => BuildError::Engine(EngineError::Arithmetic(e)),
         // The plans build only the entries TRANSACTIONS 2 allows, and give an amend's side.
         Underived::Form(_) | Underived::Side => BuildError::Illegal(Illegal { parameter: "type" }),
     })?;
-    enforce::compare(&reads, bounds, &held).map_err(mismatch)?;
+    enforce::compare(reads, bounds, &held).map_err(mismatch)?;
     let needs = needs(view, intent, planned.to, held.spend)?;
     Ok(Build {
         main: planned.main,
@@ -217,6 +272,8 @@ pub fn build(
         needs,
         enforced: enforced_of(row, &held),
         estimated: planned.estimated,
+        crosses: planned.crosses,
+        expected_order: planned.expected_order,
     })
 }
 
@@ -227,13 +284,16 @@ fn plan(
     bounds: &ConfirmedBounds,
     ctx: &BuildContext,
     row: Row,
+    picking: Picking,
 ) -> Result<Planned, BuildError> {
     match (row, intent.action) {
         (Row::RouterSwap { exact, fok }, Action::Order { side, amount, .. }) => {
-            router_take(view, intent, bounds, ctx, (exact, fok, side, amount))
+            let shape = (exact, fok, side, amount);
+            router::take(view, intent, bounds, ctx, shape, picking)
         }
         (Row::BookTake { fok, .. }, Action::Order { side, amount, .. }) => {
-            book_take(view, intent, bounds, ctx, (fok, side, amount))
+            let fixed = Fixed::of(side, amount);
+            book_take(view, intent, bounds, ctx, (fixed, fok), picking)
         }
         (Row::LimitGtc | Row::LimitMaker, Action::Order { side, amount, .. }) => limit_order(
             view,
@@ -316,7 +376,7 @@ fn enforced_of(row: Row, held: &Held) -> Enforced {
         limit_tick: held.limit.map(|(tick, _)| tick),
         max_in: held.spend.one(),
         min_out: held.min_out,
-        // A router swap without a confirmed deadline names the last second (`router_take`): none.
+        // A router call without a confirmed deadline names the last second (`router`): none.
         deadline: held.deadline.filter(|d| *d != u64::MAX),
     }
 }
@@ -346,102 +406,32 @@ fn take_settle(intent: &Intent) -> u8 {
 }
 
 /// The take a request is sent as, on the confirmed version and limit, the request maker's own orders left out
-/// (TRANSACTIONS 3, "Own orders"); its rounding is held to the confirmed bound with the rest (`build`).
+/// (TRANSACTIONS 3, "Own orders"), its flips those the router may run for it; its rounding is held to the confirmed
+/// bound with the rest (`build`).
 fn take_quote(
     view: &Overlay<'_>,
     intent: &Intent,
     bounds: &ConfirmedBounds,
-    fixed: Fixed,
-    fok: bool,
+    ctx: &BuildContext,
+    (fixed, fok): (Fixed, bool),
+    picking: Picking,
 ) -> Result<TakeQuote, BuildError> {
-    let limit_tick = bounds.limit_tick.ok_or(preview("limitTick"))?;
-    let version = bounds.version.ok_or(preview("version"))?;
+    let limit_tick = bounds.limit_tick.ok_or(missing("limitTick"))?;
+    let version = bounds.version.ok_or(missing("version"))?;
+    let (_, quote_token) = tokens(view, intent.market)?;
     let mut req = TakeRequest::new(intent.market, fixed, Some(limit_tick));
     req.version = Some(version);
     req.fok = fok;
     // TRANSACTIONS 3, "Own orders": the request's maker alone, the wallet or the clone it goes via.
     req.exclude.insert(maker_of(intent));
-    Ok(quote(view, &req)?)
-}
-
-/// A take's output token.
-fn output_token(view: &Overlay<'_>, market: MarketId, buy: bool) -> Result<TokenId, BuildError> {
-    let (base, quote) = tokens(view, market)?;
-    Ok(if buy { base } else { quote })
-}
-
-type TakeShape = (Exact, bool, Side, Amount);
-
-/// Router `swap` (TRANSACTIONS 2, the first row): amountIn ≤ maxIn and amountOut ≥ minOut enforced, the deadline in
-/// `dest`; native ETH in by value, out by UNWRAP_OUT; a hard minOut on a fee-on-transfer output refused.
-fn router_take(
-    view: &Overlay<'_>,
-    intent: &Intent,
-    bounds: &ConfirmedBounds,
-    ctx: &BuildContext,
-    shape: TakeShape,
-) -> Result<Planned, BuildError> {
-    let (exact, fok, side, amount) = shape;
-    let max_in = bounds.max_in.ok_or(preview("maxIn"))?;
-    let min_out = bounds.min_out.ok_or(preview("minOut"))?;
-    let fixed = Fixed::of(side, amount);
-    let q = take_quote(view, intent, bounds, fixed, fok)?;
-    let buy = fixed.buy();
-    let token_out = output_token(view, intent.market, buy)?;
-    let token_in = output_token(view, intent.market, !buy)?;
-    if enforce::fee_on_transfer_refuses(token_out, min_out, &ctx.fee_on_transfer) {
-        return Err(unenforceable("minOut"));
+    req.gas = ctx.gas.in_token(quote_token);
+    if matches!(intent.row()?, Row::RouterSwap { .. }) {
+        req.max_flips = intent.max_flips.unwrap_or(MAX_FLIPS);
     }
-    if (intent.native_in && Some(token_in) != ctx.weth)
-        || (intent.unwrap_out && Some(token_out) != ctx.weth)
-    {
-        return Err(BuildError::Illegal(Illegal {
-            parameter: "native",
-        }));
-    }
-    let amount_in = match exact {
-        Exact::In => q.params.amount,
-        Exact::Out => max_in,
-    };
-    let amount_out = match fixed {
-        Fixed::BaseOut(x) | Fixed::QuoteOut(x) => x.max(min_out),
-        Fixed::BaseIn(_) | Fixed::QuoteIn(_) => min_out,
-    };
-    let c = view
-        .config_word((intent.market, q.version))
-        .ok_or(EngineError::UnknownVersion(intent.market, q.version))?;
-    let swap = Swap {
-        c,
-        take: TakeParams {
-            tag: Tag::default(),
-            ..q.params
-        },
-        amounts: Amounts {
-            amount_in,
-            amount_out,
-        },
-        dest: Dest {
-            recipient: Address::ZERO,
-            deadline: bounds.deadline.unwrap_or(u64::MAX),
-            unwrap: intent.unwrap_out,
-        },
-        list: q.list.clone(),
-    };
-    Ok(Planned {
-        value: if intent.native_in {
-            amount_in
-        } else {
-            U256::ZERO
-        },
-        ..Planned::of(
-            Call::Router(RouterCall::Swap(swap)),
-            ctx.router,
-            Estimated {
-                take: Some(q.outcome),
-                expected: None,
-            },
-        )
-    })
+    Ok(match picking {
+        Picking::Best => quote_version(view, &req, version),
+        Picking::ByPrice => quote_by_price(view, &req, version),
+    }?)
 }
 
 /// The book's `take` (or the clone's): settle bits by funding; what it enforces, the input bounded by the amount in its
@@ -451,32 +441,27 @@ fn book_take(
     intent: &Intent,
     bounds: &ConfirmedBounds,
     ctx: &BuildContext,
-    shape: (bool, Side, Amount),
+    shape: (Fixed, bool),
+    picking: Picking,
 ) -> Result<Planned, BuildError> {
-    let (fok, side, amount) = shape;
-    let q = take_quote(view, intent, bounds, Fixed::of(side, amount), fok)?;
+    let q = take_quote(view, intent, bounds, ctx, shape, picking)?;
+    let estimated = q.estimated(view, intent.market, false)?;
     let params = TakeParams {
         mode: q.params.mode | take_settle(intent),
         ..q.params
     };
     let op = MarketOp::Take {
         k: q.k,
-        list: q.list.clone(),
+        list: q.list,
         p: params,
     };
     let (main, to) = maker_call(intent, ctx, op)?;
-    Ok(Planned::of(
-        main,
-        to,
-        Estimated {
-            take: Some(q.outcome),
-            expected: None,
-        },
-    ))
+    Ok(Planned::taking(main, to, estimated))
 }
 
 mod account;
 mod maker;
+pub(crate) mod router;
 use maker::{amend, ladder, limit_order, maker_call, settle};
 
 #[cfg(test)]

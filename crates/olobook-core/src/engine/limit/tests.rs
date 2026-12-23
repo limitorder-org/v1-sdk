@@ -289,8 +289,8 @@ fn a_clones_own_ask_does_not_cross_its_limit_maker_and_crosses_everyone_elses() 
 /// Spec: TRANSACTIONS 3 ("Crossing": another maker is anyone but the request's maker, the wallet or the clone it goes
 /// `via`; a crossing LIMIT GTC is a takeThenRest, which fills at the limit); OLO_INDEXING 6 ("Leave the taker's own
 /// orders out to avoid self-trades"; a takeThenRest names its orders at its limit tick; worked: 1,110,000 of the ask at
-/// P 2.34567 is exact 2,603,693.7, its quote 2,603,694 up and its fee ceil(130.18) = 131), 3 (a buy's quote is its exact
-/// sum rounded up, its fee `ceil(sum × feePpm / 10^6)`), 2 (the clone is its ask's maker)
+/// P 2.34567 is exact 2,603,693.7, its quote 2,603,694 up and its fee ceil(130.18) = 131), 3 (a buy's quote is its
+/// exact sum rounded up, its fee `ceil(sum × feePpm / 10^6)`), 2 (the clone is its ask's maker)
 #[test]
 fn a_take_then_rest_through_a_clone_leaves_its_own_ask_out() {
     let chain = with_a_clones_ask();
@@ -324,9 +324,9 @@ fn a_take_then_rest_through_a_clone_leaves_its_own_ask_out() {
     }
 }
 
-/// Spec: OLO_INDEXING 3 ("takeThenRest": what is left rests at the limit, the caller's order; 6 worked: 1,111,000 at the
-/// ask fills 111 units of 10^4 and leaves 1,000), 2 (a pool word's owner field: the maker's whole address, the clone's
-/// when it calls); EVENTS 1.4 (the clone's owner is the order's attribution)
+/// Spec: OLO_INDEXING 3 ("takeThenRest": what is left rests at the limit, the caller's order; 6 worked: 1,111,000 at
+/// the ask fills 111 units of 10^4 and leaves 1,000), 2 (a pool word's owner field: the maker's whole address, the
+/// clone's when it calls); EVENTS 1.4 (the clone's owner is the order's attribution)
 #[test]
 fn a_take_then_rest_through_a_clone_rests_the_clones_order() {
     let chain = with_a_clones_ask();
@@ -348,4 +348,22 @@ fn a_take_then_rest_through_a_clone_rests_the_clones_order() {
         (order.maker, order.owner, order.is_bid, order.tick),
         (clone(), owner(), true, Tick(ASK))
     );
+}
+
+/// Spec: TRANSACTIONS 3 ("Which takes": a LIMIT GTC that crosses is picked by price alone, since an order passed over
+/// would lie crossed behind its rest)
+#[test]
+fn a_sale_that_rests_names_every_bid_within_its_limit() {
+    // Bob's bid fills units of 10,000 and leaves 5,000 of the sale, less than one more. A wallet's market order leaves
+    // them; what rests here would lie under the clone's finer bid, 170 bps down but within the limit.
+    let mut chain = worked();
+    with_clone(&mut chain);
+    rest(&mut chain, clone(), BID - 4_000, true, u(100_000), 7);
+    let view = Overlay::new(&chain.state);
+    let sale = request(false, 5_000_000_005_000, BID - 4_000, false);
+    let Ok(LimitPlan::TakeThenRest(plan)) = limit(&view, &sale) else {
+        panic!("a sale that crosses")
+    };
+    assert_eq!(plan.outcome.base, u(5_000_000_005_000));
+    assert_eq!(plan.outcome.fills.len(), 2);
 }

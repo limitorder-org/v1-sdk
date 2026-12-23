@@ -32,7 +32,8 @@ pub struct Timeouts {
     /// s leaves the other half for the import and the catch-up.
     pub snapshot: Duration,
     /// The stream silent this long, no message and no heartbeat, is a lost connection: 30 s, three heartbeat
-    /// intervals.
+    /// intervals. Keep it well above the service's heartbeat of 10 s (4.3). A message that takes longer than this to
+    /// arrive counts as silence, and two silences after the same block load the snapshot.
     pub idle: Duration,
 }
 

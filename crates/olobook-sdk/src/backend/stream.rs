@@ -1,7 +1,7 @@
 //! The backend's WebSocket as a typed stream (BACKEND_API 6): a connection to `/v1/{chain}/ws` that names the client's
 //! `User-Agent`, over TLS for `wss`, its connect and handshake within the client's connect limit; `SUBSCRIBE` and
 //! `UNSUBSCRIBE`, each waiting for its reply; each message read into an event, a stream of a form this version does not
-//! know skipped (1.1: `v1` only grows). The caller drives it, with no task in the background: messages that arrive
+//! know skipped (1.1). The caller drives it, with no task in the background: messages that arrive
 //! while a request waits for its reply are held, a bounded number (R24), and a ping is answered as soon as it is read.
 //! Any close, error, or silence longer than `idle` reconnects: at once after a connection that carried anything, else
 //! after a wait from `reconnect` doubling to 30 s. Every topic is then subscribed again and [`StreamEvent::Reconnected`]
@@ -22,7 +22,7 @@ use url::Url;
 
 use super::client::BackendSource;
 use super::types::{
-    Account, BackendView, Depth, Interval, Kline, MyTrade, Order, Trade, later_field, or_null,
+    Account, BackendView, Depth, Interval, Kline, MyTrade, Order, Trade, or_null, rows,
 };
 use crate::error::{BackendError, TimedOut};
 use crate::wire::{self, WireError};
@@ -42,6 +42,7 @@ const FELL_BEHIND: u16 = 1013;
 
 /// A stream of BACKEND_API 6.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Topic {
     /// `<marketId>@depth`: the levels each block changed.
     Depth(MarketId),
@@ -109,10 +110,12 @@ impl Default for StreamOptions {
 
 /// What a stream gives next (BACKEND_API 6).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum StreamEvent {
     /// `@depth` or `@depth@crossing`: the levels the block changed against the levels last read, the JIT levels
     /// apart, each its new total, `0` for a level that emptied; applied only above the block `GET depth` was read at,
     /// with `crossing` as the stream's.
+    #[non_exhaustive]
     Depth {
         /// The market.
         market: MarketId,
@@ -124,6 +127,7 @@ pub enum StreamEvent {
         depth: Depth,
     },
     /// `@trade`: a fill.
+    #[non_exhaustive]
     Trade {
         /// The market.
         market: MarketId,
@@ -133,18 +137,21 @@ pub enum StreamEvent {
         trade: Trade,
     },
     /// `@kline_<interval>`: the newest candle.
+    #[non_exhaustive]
     Kline {
         /// The market.
         market: MarketId,
         /// The interval.
         interval: Interval,
-        /// The last block the backend's fills job read; none before it started.
+        /// The block the candles are complete up to, which can stay below the newest that the backend's fills job
+        /// read (BACKEND_API 1.4, 2); none before it started.
         as_of_block: Option<u64>,
         /// The candle.
         kline: Kline,
     },
     /// `@user`: the wallet's open orders (the first 1,000), its account and its trades, each none when the backend
     /// could not read it.
+    #[non_exhaustive]
     User {
         /// The wallet.
         address: Address,
@@ -152,16 +159,16 @@ pub enum StreamEvent {
         view: BackendView,
         /// Its open orders.
         orders: Option<Vec<Order>>,
-        /// Its account.
+        /// Its account, as `GET account` answers it when no token is named.
         account: Option<Account>,
-        /// Its trades of the blocks since its previous message, `myTrades`' rows newest first, at most 100; none from a
-        /// backend that predates them (1.1).
+        /// Its trades of the blocks since its previous message, `myTrades`' rows newest first, at most 100.
         trades: Option<Vec<MyTrade>>,
         /// Whether `trades` holds them all: when false, read them with `myTrades`.
         trades_complete: bool,
     },
     /// A rollback: drop what is held above `to_block`; the `@depth` and `@depth@crossing` messages after it are against
     /// the levels at its view, so read `GET depth` again.
+    #[non_exhaustive]
     Rollback {
         /// The block the chain went back to.
         to_block: u64,
@@ -175,6 +182,7 @@ pub enum StreamEvent {
     /// `@depth@crossing` `GET depth` with `crossing`, and applies only the messages above its view; `@user` reads
     /// `account`, `openOrders` and `myTrades` again; every read passes `minBlock` = the last `view.block` applied; after
     /// a 4410, drop the cursors of lists (a new generation).
+    #[non_exhaustive]
     Reconnected {
         /// The close's code.
         close: Option<u16>,
@@ -261,7 +269,7 @@ fn longer(wait: Duration, first: Duration) -> Duration {
 /// list.
 fn status_of(code: i64) -> u16 {
     match code {
-        -1100 | -1013 | -2010 | -2011 => 400,
+        -1100 | -1013 | -2010 | -2011 | -2020 => 400,
         -1121 | -2013 => 404,
         -1020 => 405,
         -1007 => 409,
@@ -298,18 +306,14 @@ fn event(topic: Topic, v: &Value) -> Result<StreamEvent, WireError> {
         Topic::User(address) => StreamEvent::User {
             address,
             view: view()?,
-            orders: or_null(wire::field(data, "orders")?, |rows| {
-                let rows = rows.as_array().ok_or(WireError {
-                    field: "orders".to_owned(),
-                    problem: "not a list",
-                })?;
-                rows.iter().map(Order::read).collect()
+            orders: or_null(wire::field(data, "orders")?, |_| {
+                rows(data, "orders", Order::read)
             })?,
             account: or_null(wire::field(data, "account")?, Account::read)?,
-            trades: later_field(data, "trades", |d, n| {
-                wire::list(d, n)?.iter().map(MyTrade::read).collect()
+            trades: or_null(wire::field(data, "trades")?, |_| {
+                rows(data, "trades", MyTrade::read)
             })?,
-            trades_complete: later_field(data, "tradesComplete", wire::flag)?.unwrap_or(false),
+            trades_complete: wire::flag(data, "tradesComplete")?,
         },
     })
 }

@@ -359,13 +359,20 @@ impl Rpc {
         )
     }
 
+    /// `eth_gasPrice`: what a unit of gas costs now, in wei of the native token.
+    pub async fn gas_price(&self) -> Result<u128, RpcError> {
+        self.fee("eth_gasPrice").await
+    }
+
     /// `eth_gasPrice` and `eth_maxPriorityFeePerGas`.
     pub async fn fees(&self) -> Result<(u128, u128), RpcError> {
-        let price = quantity(&self.request("eth_gasPrice", json!([])).await?)?;
-        let tip = quantity(&self.request("eth_maxPriorityFeePerGas", json!([])).await?)?;
-        let narrow =
-            |v: U256| u128::try_from(v).map_err(|_| RpcError::Result("a fee past u128".into()));
-        Ok((narrow(price)?, narrow(tip)?))
+        let price = self.gas_price().await?;
+        Ok((price, self.fee("eth_maxPriorityFeePerGas").await?))
+    }
+
+    async fn fee(&self, method: &str) -> Result<u128, RpcError> {
+        u128::try_from(quantity(&self.request(method, json!([])).await?)?)
+            .map_err(|_| RpcError::Result("a fee past u128".into()))
     }
 
     /// `eth_sendRawTransaction`.

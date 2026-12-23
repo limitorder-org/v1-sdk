@@ -5,13 +5,13 @@
 use alloy_primitives::{Address, B256, U256};
 use olobook_core::protocol::ids::TokenId;
 use serde_json::Value;
-use std::collections::BTreeMap;
 
-use super::{amount_or_null, later_field, or_null, small};
+use super::{amount_or_null, or_null, rows, small};
 use crate::wire::{self, WireError};
 
 /// A value read on the chain (BACKEND_API 5.1, 5.2): at a block, by its hash.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Anchored {
     /// The value, in wei.
     pub amount: U256,
@@ -37,46 +37,30 @@ impl Anchored {
     }
 }
 
-/// A token's allowances (BACKEND_API 5.1): for the book, the router and each of the wallet's Broker clones, each
-/// anchored, none where the providers do not agree.
+/// A token's allowances (BACKEND_API 5.1): the wallet's for the book and for the router, each anchored, none where the
+/// providers do not agree.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Allowances {
     /// For the book.
     pub book: Option<Anchored>,
     /// For the router.
     pub router: Option<Anchored>,
-    /// For each clone (IS API 6.5).
-    pub clones: BTreeMap<Address, Option<Anchored>>,
 }
 
 impl Allowances {
-    /// `{ book, router, clones: { "<clone>": … } }`.
+    /// `{ book, router }`.
     pub fn read(v: &Value) -> Result<Self, WireError> {
-        let clones = wire::field(v, "clones")?
-            .as_object()
-            .ok_or_else(|| WireError {
-                field: "clones".to_owned(),
-                problem: "not an object",
-            })?
-            .iter()
-            .map(|(clone, allowance)| {
-                let at = wire::parse_address(clone).ok_or_else(|| WireError {
-                    field: "clones".to_owned(),
-                    problem: "a key that is not a lowercase address",
-                })?;
-                Ok((at, or_null(allowance, Anchored::read)?))
-            })
-            .collect::<Result<_, WireError>>()?;
         Ok(Self {
             book: Anchored::field(v, "book")?,
             router: Anchored::field(v, "router")?,
-            clones,
         })
     }
 }
 
 /// An account's part of a token's balances (BACKEND_API 5.1 `accounts`): the wallet's, or one of its Broker clones'.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct AccountPart {
     /// The account.
     pub address: Address,
@@ -99,6 +83,7 @@ impl AccountPart {
 
 /// A token's row of `account` (BACKEND_API 5.1).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Balance {
     /// The token's registry id.
     pub token_id: TokenId,
@@ -110,22 +95,21 @@ pub struct Balance {
     pub wallet: Option<Anchored>,
     /// The chain's native balance, on WETH's row alone; none on every other row and where the providers do not agree.
     pub native: Option<Anchored>,
-    /// The book balance (IS API 6.1); null where the indexing service says null.
+    /// The book balance (IS API 6.1); none while the indexing service's balance is not current.
     pub book: Option<U256>,
-    /// The base filled and not claimed.
-    pub claimable: Option<U256>,
-    /// What the wallet's orders hold.
-    pub locked: Option<U256>,
-    /// Its clones' internal balances.
+    /// What claims of the wallet's orders would pay now (IS ALGORITHMS 7.1).
+    pub claimable: U256,
+    /// What the wallet's orders hold (IS ALGORITHMS 7.2).
+    pub locked: U256,
+    /// `book` and `claimable` together (IS API 6.1); none where `book` is.
     pub internal: Option<U256>,
     /// What claims of the wallet's flip-pending legs would pay now, the maker part included (IS ALGORITHMS 7.2, 7.3):
     /// the fills of its Flip to Make legs that a flip of their pair would claim and move to its other leg, which are in
-    /// neither `claimable` nor `locked`. None where the indexing service says null, and from a backend that predates it
-    /// (1.1).
-    pub flip_pending: Option<U256>,
+    /// neither `claimable` nor `locked`.
+    pub flip_pending: U256,
     /// Each account's part, as the indexing service lists them (IS API 6.1 `accounts[]`), empty for a token it does not
-    /// list; none from a backend that predates it (1.1).
-    pub accounts: Option<Vec<AccountPart>>,
+    /// list.
+    pub accounts: Vec<AccountPart>,
     /// Its allowances.
     pub allowances: Allowances,
 }
@@ -145,20 +129,20 @@ impl Balance {
             wallet: Anchored::field(v, "wallet")?,
             native,
             book: amount_or_null(v, "book")?,
-            claimable: amount_or_null(v, "claimable")?,
-            locked: amount_or_null(v, "locked")?,
+            claimable: wire::amount(v, "claimable")?,
+            locked: wire::amount(v, "locked")?,
             internal: amount_or_null(v, "internal")?,
-            flip_pending: later_field(v, "flipPending", wire::amount)?,
-            accounts: later_field(v, "accounts", |v, name| {
-                wire::list(v, name)?.iter().map(AccountPart::read).collect()
-            })?,
+            flip_pending: wire::amount(v, "flipPending")?,
+            accounts: rows(v, "accounts", AccountPart::read)?,
             allowances: Allowances::read(wire::field(v, "allowances")?)?,
         })
     }
 }
 
-/// A wallet's account (BACKEND_API 5.1): one row per token it holds anywhere or has orders in, by token id.
+/// A wallet's account (BACKEND_API 5.1): one row per token, by token id, of the tokens asked for or, when none was, of
+/// every token the indexing service lists for the wallet and the markets' first 1,000.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Account {
     /// The wallet.
     pub address: Address,

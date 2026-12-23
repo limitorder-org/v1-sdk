@@ -15,10 +15,11 @@ use crate::engine::book::{SideFilter, side};
 use crate::engine::error::EngineError;
 use crate::engine::num::{self, big, price_num};
 use crate::engine::overlay::Overlay;
-use crate::engine::quote::{Fixed, TakeQuote, TakeRequest, quote_version};
+use crate::engine::quote::{TakeQuote, TakeRequest, quote_version};
 use crate::engine::router::{RouterContext, SwapOutcome, replay};
 use crate::protocol::calls::{RouterCall, Swap};
 use crate::protocol::ids::{MarketId, TokenId, VersionNo};
+use crate::protocol::intent::Fixed;
 use crate::protocol::params::{Tag, TakeParams, hop};
 use crate::protocol::router_words::{Amounts, Dest, Hop};
 

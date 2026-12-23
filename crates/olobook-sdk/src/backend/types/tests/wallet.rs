@@ -3,7 +3,7 @@
 
 use alloy_primitives::{U256, address, b256};
 use olobook_core::protocol::ids::{MarketId, Pos, Slot, Tick, TokenId, VersionNo};
-use olobook_core::protocol::intent::Side;
+use olobook_core::protocol::intent::{OrderRef, Side};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -22,8 +22,8 @@ fn at_586(amount: u64) -> Anchored {
     }
 }
 
-/// WETH's row: its native balance, a clone's allowance and a router's the providers did not agree on, and the wallet's
-/// and a clone's parts, the clone's book balance not current.
+/// WETH's row: its native balance, a router's allowance the providers did not agree on, and the wallet's and a clone's
+/// parts, the clone's book balance not current.
 fn weth_row() -> Value {
     json!({
         "tokenId": 2, "token": format!("0x{:040x}", 0xaa), "symbol": "WETH",
@@ -33,22 +33,21 @@ fn weth_row() -> Value {
             { "address": format!("0x{:040x}", 0xc), "book": "100", "claimable": "0" },
             { "address": format!("0x{:040x}", 0xc1), "book": null, "claimable": "0" },
         ],
-        "allowances": { "book": anchored("0"), "router": null,
-                        "clones": { format!("0x{:040x}", 0xc1): anchored("9") } },
+        "allowances": { "book": anchored("9"), "router": null },
     })
 }
 
 /// Spec: BACKEND_API 5.1 (`account`: `{ view, address, asOfBlock, balances }`; a row's `tokenId`, `token`, `symbol`,
 /// `wallet` `{ amount, block, hash }` or null without agreement, WETH's row alone with `native`, `book`, `claimable`,
-/// `locked`, `internal`, `flipPending` (null where the indexing service says null), `accounts`
-/// `[{ address, book, claimable }]` (`book` null when not current), and `allowances` `{ book, router, clones }`); 1.1
-/// (`flipPending`, which a backend that predates it leaves out)
+/// `locked`, `internal`, `flipPending`, `accounts` `[{ address, book, claimable }]` (`book` null when not current, `[]`
+/// for a token the indexing service does not list), and `allowances` `{ book, router }`); IS API 6.1 (`book`
+/// and `internal` null when not current; `claimable`, `locked` and `flipPending` never)
 #[test]
 fn an_account_reads_every_row_field() {
     let other = json!({
         "tokenId": 3, "token": format!("0x{:040x}", 0xbb), "symbol": null, "wallet": null,
-        "book": "0", "claimable": "0", "locked": "0", "internal": "0",
-        "allowances": { "book": null, "router": null, "clones": {} },
+        "book": "0", "claimable": "0", "locked": "0", "internal": "0", "flipPending": "0", "accounts": [],
+        "allowances": { "book": null, "router": anchored("8") },
     });
     let body = json!({ "view": view(), "address": format!("0x{:040x}", 0xc), "asOfBlock": 586,
                        "balances": [weth_row(), other] });
@@ -68,11 +67,11 @@ fn an_account_reads_every_row_field() {
             wallet: Some(at_586(5000)),
             native: Some(at_586(70)),
             book: Some(U256::from(100u8)),
-            claimable: Some(U256::ZERO),
-            locked: Some(U256::from(1500u16)),
+            claimable: U256::ZERO,
+            locked: U256::from(1500u16),
             internal: None,
-            flip_pending: Some(U256::from(40u8)),
-            accounts: Some(vec![
+            flip_pending: U256::from(40u8),
+            accounts: vec![
                 AccountPart {
                     address: address!("000000000000000000000000000000000000000c"),
                     book: Some(U256::from(100u8)),
@@ -83,58 +82,35 @@ fn an_account_reads_every_row_field() {
                     book: None,
                     claimable: U256::ZERO,
                 },
-            ]),
+            ],
             allowances: Allowances {
-                book: Some(at_586(0)),
+                book: Some(at_586(9)),
                 router: None,
-                clones: BTreeMap::from([(
-                    address!("00000000000000000000000000000000000000c1"),
-                    Some(at_586(9))
-                )]),
             },
         }
     );
-    // No `native` on another token's row; its wallet balance without agreement; no `flipPending`, as from a backend
-    // that predates it, and null where the indexing service says null.
-    assert_eq!(
-        (
-            account.balances[1].native,
-            account.balances[1].wallet,
-            account.balances[1].flip_pending
-        ),
-        (None, None, None)
-    );
-    let mut unknown = weth_row();
-    unknown["flipPending"] = Value::Null;
-    assert_eq!(Balance::read(&unknown).unwrap().flip_pending, None);
+    // No `native` on another token's row; its wallet balance without agreement; no account of the wallet's holds any.
+    let other = &account.balances[1];
+    assert_eq!((other.native, other.wallet), (None, None));
+    assert_eq!((other.flip_pending, other.accounts.len()), (U256::ZERO, 0));
+    let allowances = (other.allowances.book, other.allowances.router);
+    assert_eq!(allowances, (None, Some(at_586(8))));
     assert_eq!(
         Account::read(&grown(&body, &["balances"])).unwrap(),
         account
     );
-    refused_without(&weth_row(), "allowances", Balance::read);
-    refused_without(&weth_row()["accounts"][0], "claimable", AccountPart::read);
-    let mut keyed = weth_row();
-    keyed["allowances"]["clones"] = json!({ "not an address": null });
-    assert_eq!(Balance::read(&keyed).unwrap_err().field, "clones");
-}
-
-/// Spec: BACKEND_API 5.1 (`accounts`: `[]` for a token the indexing service does not list), 1.1 (`v1` grows: a backend
-/// that predates `accounts` leaves it out)
-#[test]
-fn a_rows_accounts_are_none_where_a_backend_leaves_them_out() {
-    for (accounts, expected) in [
-        (Some(json!([])), Some(vec![])),
-        (Some(json!(null)), None),
-        (None, None),
+    for field in [
+        "allowances",
+        "accounts",
+        "flipPending",
+        "claimable",
+        "locked",
     ] {
-        let mut row = weth_row();
-        let object = row.as_object_mut().unwrap();
-        object.remove("accounts");
-        if let Some(accounts) = accounts {
-            object.insert("accounts".into(), accounts);
-        }
-        assert_eq!(Balance::read(&row).unwrap().accounts, expected);
+        refused_without(&weth_row(), field, Balance::read);
     }
+    refused_without(&weth_row()["accounts"][0], "claimable", AccountPart::read);
+    refused_without(&weth_row()["allowances"], "book", Allowances::read);
+    refused_without(&weth_row()["allowances"], "router", Allowances::read);
 }
 
 /// A batch sub-order, closed: no order id, no position (BACKEND_API 4.3).
@@ -143,21 +119,28 @@ fn sub_order() -> Value {
         "orderId": null, "marketId": 4, "version": 2, "kind": "batch", "pos": null, "slot": 7, "index": 3,
         "side": "SELL", "type": "LIMIT", "timeInForce": "GTC", "price": null, "tick": 4_200,
         "origQty": "300", "executedQty": "300", "status": "FILLED", "claimable": "0",
-        "time": 1_699_000_000_000_u64, "updateTime": 1_699_000_600_000_u64, "tx": format!("0x{:064x}", 5),
+        "time": 1_699_000_000_000_u64, "closedTime": 1_699_000_600_000_u64, "tx": format!("0x{:064x}", 5),
+        "maker": format!("0x{:040x}", 0xc), "flipPending": false, "orderListId": null,
     })
 }
 
-/// Spec: BACKEND_API 4.3 (`openOrders` and `allOrders`: `{ asOfBlock, orders, next }`; an order's `orderId` (null for a
-/// sub-order), `marketId`, `version`, `kind`, `pos`, `slot`, `index`, `side`, `price`, `tick`, `origQty`,
-/// `executedQty`, `status`, `claimable`, `time`, `updateTime`, `tx`); 1.1 (an unknown enumeration value is accepted)
+/// The order id BACKEND_API 1.2 writes as its example: position 7 of a version 1 whose fee is 200 ppm and maker share 0
+/// (OLO_INDEXING 1.4: `pos | makerBps << 206 | feePpm << 220 | version << 240`).
+const ORDER_ID: &str = "0x0001000c80000000000000000000000000000000000000000000000000000007";
+
+/// Spec: BACKEND_API 1.2 (an `orderId` is `pos | tag << 206`, written `0x` and 64 lowercase hex digits, [`ORDER_ID`]),
+/// 4.3 (`openOrders` and `allOrders`: `{ asOfBlock, orders, next }`; an order's `orderId` (null for a sub-order),
+/// `marketId`, `version`, `kind`, `pos`, `slot`, `index`, `side`, `price`, `tick`, `origQty`, `executedQty`, `status`,
+/// `claimable`, `time`, `closedTime`, `tx`, `maker`, `flipPending`, `orderListId`); 1.1 (an unknown enumeration value
+/// is accepted)
 #[test]
 fn orders_read_every_field_and_unknown_values() {
     let pool = json!({
-        "orderId": "1", "marketId": 4, "version": 2, "kind": "pool", "pos": 1, "slot": null, "index": null,
+        "orderId": ORDER_ID, "marketId": 4, "version": 1, "kind": "pool", "pos": 7, "slot": null, "index": null,
         "side": "BUY", "type": "LIMIT", "timeInForce": "GTC", "price": "2499.900000000000000000",
         "tick": 26_249_990, "origQty": "1500", "executedQty": "500", "status": "PARTIALLY_FILLED",
-        "claimable": "500", "time": 1_699_999_000_000_u64, "updateTime": 1_699_999_000_000_u64,
-        "tx": format!("0x{:064x}", 8),
+        "claimable": "500", "time": 1_699_999_000_000_u64, "closedTime": null, "tx": format!("0x{:064x}", 8),
+        "maker": format!("0x{:040x}", 0xc), "flipPending": false, "orderListId": null,
     });
     let body = json!({ "asOfBlock": 586, "orders": [pool, sub_order()], "next": "opaque" });
     let read = Orders::read(&body).unwrap();
@@ -169,9 +152,9 @@ fn orders_read_every_field_and_unknown_values() {
     assert_eq!(
         (open.order_id, open.kind.clone(), open.pos, open.side),
         (
-            Some(U256::from(1u8)),
+            Some(U256::from(7u8) | (U256::from(200u8) << 220) | (U256::from(1u8) << 240)),
             OrderKind::Pool,
-            Some(Pos(1)),
+            Some(Pos(7)),
             Side::Buy
         )
     );
@@ -201,10 +184,10 @@ fn orders_read_every_field_and_unknown_values() {
             status: OrderStatus::Filled,
             claimable: U256::ZERO,
             time: 1_699_000_000_000,
-            update_time: 1_699_000_600_000,
+            closed_time: Some(1_699_000_600_000),
             tx: b256!("0000000000000000000000000000000000000000000000000000000000000005"),
-            maker: None,
-            flip_pending: None,
+            maker: address!("000000000000000000000000000000000000000c"),
+            flip_pending: false,
             order_list_id: None,
         }
     );
@@ -218,72 +201,109 @@ fn orders_read_every_field_and_unknown_values() {
     let mut no_side = sub_order();
     no_side["side"] = json!("BOTH");
     assert_eq!(Order::read(&no_side).unwrap_err().field, "side");
-    refused_without(&sub_order(), "updateTime", Order::read);
+    for field in sub_order().as_object().unwrap().keys() {
+        // Always `LIMIT` and `GTC`: no field of the typed order.
+        if !["type", "timeInForce"].contains(&field.as_str()) {
+            refused_without(&sub_order(), field, Order::read);
+        }
+    }
+    // An id in any other form is none of the API's.
+    let bare = "0001000c80000000000000000000000000000000000000000000000000000007";
+    for id in ["7", "0x7", bare] {
+        let mut wrong = sub_order();
+        wrong["orderId"] = json!(id);
+        assert_eq!(Order::read(&wrong).unwrap_err().field, "orderId", "{id}");
+    }
 }
 
 /// Spec: BACKEND_API 4.3 (an order's `origQty`, its filled total and the amount it holds open, null for a closed order
 /// whose closing row the indexing service no longer holds; `maker`, the wallet or one of its Broker clones;
-/// `flipPending`, false for no Flip to Make leg; `orderListId`, `"<clone>:<pairId>"`, null for an order of no pair),
-/// 1.1 (`v1` grows: a backend that predates `maker`, `flipPending` and `orderListId` leaves them out)
+/// `flipPending`, false for no Flip to Make leg; `orderListId`, `"<clone>:<pairId>"`, null for an order of no pair;
+/// `closedTime`, null while the order is open)
 #[test]
-fn an_orders_maker_flip_state_and_pair_are_read() {
+fn an_orders_maker_flip_state_pair_and_close_are_read() {
     let mut leg = sub_order();
     leg["maker"] = json!(format!("0x{:040x}", 0xc1));
     leg["flipPending"] = json!(true);
     leg["orderListId"] = json!(format!("0x{:040x}:7", 0xc1));
+    leg["closedTime"] = json!(null);
     let leg = Order::read(&leg).unwrap();
     assert_eq!(
         (leg.maker, leg.flip_pending, leg.order_list_id.as_deref()),
         (
-            Some(address!("00000000000000000000000000000000000000c1")),
-            Some(true),
+            address!("00000000000000000000000000000000000000c1"),
+            true,
             Some("0x00000000000000000000000000000000000000c1:7")
         )
     );
-    let mut alone = sub_order();
-    alone["maker"] = json!(format!("0x{:040x}", 0xc));
-    alone["flipPending"] = json!(false);
-    alone["orderListId"] = json!(null);
-    let alone = Order::read(&alone).unwrap();
-    assert_eq!(
-        (alone.maker, alone.flip_pending, alone.order_list_id),
-        (
-            Some(address!("000000000000000000000000000000000000000c")),
-            Some(false),
-            None
-        )
-    );
-    let mut nulls = sub_order();
-    nulls["maker"] = json!(null);
-    nulls["flipPending"] = json!(null);
-    let nulls = Order::read(&nulls).unwrap();
-    assert_eq!((nulls.maker, nulls.flip_pending), (None, None));
+    assert_eq!(leg.closed_time, None);
     let mut unknown = sub_order();
     unknown["origQty"] = json!(null);
     assert_eq!(Order::read(&unknown).unwrap().orig_qty, None);
-    refused_without(&sub_order(), "origQty", Order::read);
     let mut not_an_address = sub_order();
     not_an_address["maker"] = json!("clone");
     assert_eq!(Order::read(&not_an_address).unwrap_err().field, "maker");
 }
 
+/// Spec: BACKEND_API 1.2 ("An order's name": `{ kind, version, pos, slot, index }`, `kind` `pool`, a position; `batch`,
+/// a slot and an index; `slot`, a slot alone; a field its kind does not have null), 1.1 (a kind this version does not
+/// know is accepted, and names no order the SDK can cancel or claim)
+#[test]
+fn an_orders_name_is_the_order_an_intent_names() {
+    let name = |kind: &str, pos: Value, slot: Value, index: Value| {
+        let name = json!({ "kind": kind, "version": 3, "pos": pos, "slot": slot, "index": index });
+        OrderName::read(&name).unwrap().order()
+    };
+    let null = Value::Null;
+    let version = VersionNo(3);
+    assert_eq!(
+        name("pool", json!(9), null.clone(), null.clone()),
+        Some(OrderRef::Pool {
+            version,
+            pos: Pos(9)
+        })
+    );
+    assert_eq!(
+        name("batch", null.clone(), json!(4), json!(2)),
+        Some(OrderRef::Batch {
+            version,
+            slot: Slot(4),
+            index: 2
+        })
+    );
+    assert_eq!(
+        name("slot", null.clone(), json!(4), null.clone()),
+        Some(OrderRef::Slot {
+            version,
+            slot: Slot(4)
+        })
+    );
+    assert_eq!(name("routed", null.clone(), json!(4), json!(2)), None);
+    // A name that lacks what its kind is named by is no order's.
+    assert_eq!(name("pool", null.clone(), json!(4), json!(2)), None);
+    assert_eq!(name("batch", json!(9), json!(4), null), None);
+    let whole = json!({ "kind": "pool", "version": 3, "pos": 9, "slot": null, "index": null });
+    for field in ["kind", "version", "pos", "slot", "index"] {
+        refused_without(&whole, field, OrderName::read);
+    }
+}
+
 /// Spec: BACKEND_API 4.3 (`myTrades`: `{ asOfBlock, trades, next }`; a fill of the wallet's order `{ id, isMaker: true,
-/// isBuyer, marketId, price, tick, base, quote, rebate, time, tx, order: { kind, pos, slot, index } }`; a take of its
-/// own `{ id, isMaker: false, isBuyer, marketId, averagePrice, firstPrice, firstTick, lastPrice, lastTick, base,
-/// quote, fee, time, tx }`; each with `version`, the market's version it filled, none where a backend that predates it
-/// leaves it out, 1.1)
+/// isBuyer, marketId, price, tick, base, quote, rebate, time, tx, order, version }`, `order` the order's name, 1.2; a
+/// take of its own `{ id, isMaker: false, isBuyer, marketId, averagePrice, firstPrice, firstTick, lastPrice, lastTick,
+/// base, quote, fee, time, tx, version }`; `version` the market's version it filled)
 #[test]
 fn my_trades_read_both_row_shapes() {
     let fill = json!({
         "id": "586.3.1", "isMaker": true, "isBuyer": false, "marketId": 4, "price": null, "tick": 4_200,
         "base": "100", "quote": "42", "rebate": "1", "time": 1_699_000_300_000_u64, "tx": format!("0x{:064x}", 7),
-        "order": { "kind": "batch", "pos": null, "slot": 7, "index": 3 },
+        "order": { "kind": "batch", "version": 2, "pos": null, "slot": 7, "index": 3 }, "version": 2,
     });
     let take = json!({
         "id": "585.2", "isMaker": false, "isBuyer": true, "marketId": 4, "averagePrice": "0.420000000000000000",
         "firstPrice": "0.419000000000000000", "firstTick": 4_190, "lastPrice": "0.421000000000000000",
         "lastTick": 4_210, "base": "1000", "quote": "420", "fee": "2", "time": 1_699_000_200_000_u64,
-        "tx": format!("0x{:064x}", 6),
+        "tx": format!("0x{:064x}", 6), "version": 1,
     });
     let body = json!({ "asOfBlock": 586, "trades": [fill, take], "next": null });
     let read = MyTrades::read(&body).unwrap();
@@ -303,13 +323,14 @@ fn my_trades_read_both_row_shapes() {
                 rebate: U256::from(1u8),
                 time: 1_699_000_300_000,
                 tx: tx(7),
-                order: FilledOrder {
+                order: OrderName {
                     kind: OrderKind::Batch,
+                    version: VersionNo(2),
                     pos: None,
                     slot: Some(Slot(7)),
                     index: Some(3),
                 },
-                version: None,
+                version: VersionNo(2),
             }),
             MyTrade::Take(OwnTake {
                 id: "585.2".into(),
@@ -325,28 +346,19 @@ fn my_trades_read_both_row_shapes() {
                 fee: U256::from(2u8),
                 time: 1_699_000_200_000,
                 tx: tx(6),
-                version: None,
+                version: VersionNo(1),
             }),
         ]
     );
     assert_eq!(MyTrades::read(&grown(&body, &["trades"])).unwrap(), read);
-    for (version, expected) in [(json!(2), Some(VersionNo(2))), (json!(null), None)] {
-        for row in body["trades"].as_array().unwrap() {
-            let mut row = row.clone();
-            row["version"] = version.clone();
-            let got = match MyTrade::read(&row).unwrap() {
-                MyTrade::Fill(f) => f.version,
-                MyTrade::Take(t) => t.version,
-            };
-            assert_eq!(got, expected);
+    for row in body["trades"].as_array().unwrap() {
+        for field in row.as_object().unwrap().keys() {
+            refused_without(row, field, MyTrade::read);
         }
     }
-    refused_without(&body["trades"][0], "order", MyTrade::read);
-    refused_without(&body["trades"][1], "fee", MyTrade::read);
 }
 
-/// A Broker clone with a FlipStrategy and one delegate's seat, allowed in market 4, refused in market 5, with an inflow
-/// allowance of 0xaa.
+/// A Broker clone with a FlipStrategy and one delegate's seat, allowed in market 4, refused in market 5.
 fn clone_row() -> Value {
     json!({
         "clone": format!("0x{:040x}", 0xd1), "paused": true, "createdTime": 1_699_000_000_000_u64, "homeMarketId": 4,
@@ -354,18 +366,17 @@ fn clone_row() -> Value {
         "delegates": [{
             "who": format!("0x{:040x}", 0xd3), "expiry": 1_800_000_000_000_u64, "actions": 13, "allMarkets": false,
             "retired": false, "markets": { "4": true, "5": false },
-            "inflow": { format!("0x{:040x}", 0xaa): { "remaining": "700", "set": true } },
         }],
     })
 }
 
-/// Spec: BACKEND_API 5.3 (`brokers`: `{ view, asOfBlock, brokers }`; each clone `clone`, `paused`, `createdTime`,
+/// Spec: BACKEND_API 5.3 (`brokers`: `{ view, asOfBlock, brokers, next }`; each clone `clone`, `paused`, `createdTime`,
 /// `homeMarketId` (null before its first order), `strategy` `{ address, enabled, minEligibleFilled }` or null, and
-/// `delegates`, each `{ who, expiry, actions, allMarkets, retired, markets, inflow }`, `markets` `{ "<marketId>": bool }`
-/// and `inflow` `{ "<token>": { remaining, set } }`), 1.2 (times in unix milliseconds, amounts in wei)
+/// `delegates`, each `{ who, expiry, actions, allMarkets, retired, markets }`, `markets` `{ "<marketId>": bool }`; a
+/// seat that never ends has the `expiry` `18446744073709551615`), 1.2 (times in unix milliseconds, amounts in wei)
 #[test]
 fn broker_clones_read_with_their_strategies_and_seats() {
-    let body = json!({ "view": view(), "asOfBlock": 586, "brokers": [clone_row()] });
+    let body = json!({ "view": view(), "asOfBlock": 586, "brokers": [clone_row()], "next": null });
     let read = Viewed::read(&body, Brokers::read).unwrap();
     assert_eq!(read.view.block, 587);
     assert_eq!(read.value.as_of_block, 586);
@@ -388,13 +399,6 @@ fn broker_clones_read_with_their_strategies_and_seats() {
                 all_markets: false,
                 retired: false,
                 markets: BTreeMap::from([(MarketId(4), true), (MarketId(5), false)]),
-                inflow: BTreeMap::from([(
-                    address!("00000000000000000000000000000000000000aa"),
-                    Inflow {
-                        remaining: U256::from(700u16),
-                        set: true,
-                    },
-                )]),
             }],
         }]
     );
@@ -406,11 +410,33 @@ fn broker_clones_read_with_their_strategies_and_seats() {
     let bare = Broker::read(&bare).unwrap();
     assert_eq!((bare.home_market_id, bare.strategy), (None, None));
     refused_without(&clone_row(), "strategy", Broker::read);
-    refused_without(&clone_row()["delegates"][0], "inflow", Delegate::read);
+    let mut forever = clone_row()["delegates"][0].clone();
+    forever["expiry"] = json!(18_446_744_073_709_551_615_u64);
+    assert_eq!(Delegate::read(&forever).unwrap().expiry, u64::MAX);
+    refused_without(&clone_row()["delegates"][0], "expiry", Delegate::read);
     let mut market = clone_row()["delegates"][0].clone();
     market["markets"] = json!({ "four": true });
     assert_eq!(Delegate::read(&market).unwrap_err().field, "markets");
-    let mut token = clone_row()["delegates"][0].clone();
-    token["inflow"] = json!({ format!("0x{:040X}", 0xaa): { "remaining": "1", "set": false } });
-    assert_eq!(Delegate::read(&token).unwrap_err().field, "inflow");
+}
+
+/// Spec: BACKEND_API 5.3 (`brokers`' `next`: the `after` of the next page, a clone's address, or null when no clone
+/// follows). A service from before the pages writes no `next` and answers every clone at once: its answer is the last
+/// page
+#[test]
+fn a_page_of_clones_reads_its_next() {
+    let next = |next: Option<Value>| {
+        let mut page = json!({ "asOfBlock": 586, "brokers": [] });
+        if let Some(next) = next {
+            page["next"] = next;
+        }
+        Brokers::read(&page).map(|page| page.next)
+    };
+    let clone = address!("00000000000000000000000000000000000000d1");
+    let written = json!("0x00000000000000000000000000000000000000d1");
+    assert_eq!(next(Some(written)), Ok(Some(clone)));
+    assert_eq!(next(Some(json!(null))), Ok(None));
+    assert_eq!(next(None), Ok(None));
+    for wrong in [json!("d1"), json!(209)] {
+        assert_eq!(next(Some(wrong)).unwrap_err().field, "next");
+    }
 }

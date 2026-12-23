@@ -4,23 +4,23 @@
 //! strategy's retired counts and its live pairs' counts, all of them state.
 
 use alloy_primitives::{Address, U256};
-use num_bigint::BigInt;
+use num_bigint::{BigInt, BigUint};
 
 use crate::derived::balances::current_balance;
 use crate::derived::error::DerivedError;
 use crate::derived::owed::{live_order, owed};
-use crate::derived::rational::Rational;
 use crate::protocol::error::ArithmeticError;
 use crate::protocol::grid::quote_down;
 use crate::state::DeploymentState;
-use crate::state::formulas::price::{big, mid};
+use crate::state::formulas::price::{add, big, fits, floor_of, mid};
 
 /// A Hosting's value (ALGORITHMS.md 11.1), home market quote wei, over the clone's own address and its records in
 /// the home market `m`, with `M` its mid:
 /// `balance(quote) + floor(balance(base) × M) + claimable in quote + floor(claimable in base × M)
 ///  + Σ open asks floor(open × M) + Σ open bids quoteDown(open, tick)`, flip-pending records' claimables included.
 ///
-/// None without a home market or a mid, or when a book balance row of the clone is not current.
+/// None without a home market or a mid, when a book balance row of the clone is not current, or when the value does not
+/// fit 256 bits.
 pub fn hosting_value(
     state: &DeploymentState,
     clone: Address,
@@ -35,7 +35,7 @@ pub fn hosting_value(
         .book()
         .market(home)
         .ok_or(DerivedError::UnknownMarket(home))?;
-    let Some(m) = mid(state, home)?.map(|r| Rational::of_ratio(&r)) else {
+    let Some(m) = mid(state, home)? else {
         return Ok(None);
     };
     let (Some(base_balance), Some(quote_balance)) = (
@@ -44,45 +44,27 @@ pub fn hosting_value(
     ) else {
         return Ok(None);
     };
-    let op = ArithmeticError {
-        op: "a Hosting's value",
-    };
-    let (mut claim_base, mut claim_quote, mut asks, mut bids) =
-        (U256::ZERO, U256::ZERO, U256::ZERO, U256::ZERO);
+    let op = "a Hosting's value";
+    let mut value = add(&big(quote_balance), &floor_of(&big(base_balance), &m)?, op)?;
+    let mut claim_base = BigUint::ZERO;
     for key in state.owned(broker.owner) {
         let Some(order) = live_order(state, *key).filter(|o| o.maker == clone && o.market == home)
         else {
             continue;
         };
         let paid = owed(state, &order)?;
-        if order.is_bid {
-            claim_base = claim_base.checked_add(paid.proceeds).ok_or(op)?;
-            bids = bids
-                .checked_add(quote_down(order.open, order.tick)?)
-                .ok_or(op)?;
+        let open = if order.is_bid {
+            claim_base = add(&claim_base, &big(paid.proceeds), op)?;
+            big(quote_down(order.open, order.tick)?)
         } else {
-            claim_quote = claim_quote.checked_add(paid.proceeds).ok_or(op)?;
-            asks = asks.checked_add(times(order.open, &m)?).ok_or(op)?;
-        }
-        claim_quote = claim_quote.checked_add(paid.part).ok_or(op)?;
+            value = add(&value, &big(paid.proceeds), op)?;
+            floor_of(&big(order.open), &m)?
+        };
+        value = add(&value, &big(paid.part), op)?;
+        value = add(&value, &open, op)?;
     }
-    let value = [
-        quote_balance,
-        times(base_balance, &m)?,
-        claim_quote,
-        times(claim_base, &m)?,
-        asks,
-        bids,
-    ]
-    .into_iter()
-    .try_fold(U256::ZERO, |sum, part| sum.checked_add(part))
-    .ok_or(op)?;
-    Ok(Some(value))
-}
-
-/// `floor(amount × M)`.
-fn times(amount: U256, m: &Rational) -> Result<U256, DerivedError> {
-    Ok(Rational::amount(amount).mul(m)?.floor_amount()?)
+    value = add(&value, &floor_of(&claim_base, &m)?, op)?;
+    Ok(fits(&value))
 }
 
 /// A Hosting's PnL (ALGORITHMS.md 11.3): `value + Σ withdrawn_value − Σ deposited_value` over the clone's Hosting

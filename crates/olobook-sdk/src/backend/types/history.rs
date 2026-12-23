@@ -4,11 +4,11 @@
 //! none of is none; a kind this version does not know is read as [`HistoryEvent::Other`] (1.1).
 
 use alloy_primitives::{Address, B256, U256};
-use olobook_core::protocol::ids::{MarketId, Slot, Tick, VersionNo};
+use olobook_core::protocol::ids::{MarketId, Tick, VersionNo};
 use olobook_core::protocol::intent::Side;
 use serde_json::Value;
 
-use super::orders::{FilledOrder, OwnTake, side};
+use super::orders::{OrderName, OwnTake, side};
 use super::{amount_or_null, owned, small, small_or_null};
 use crate::wire::{self, WireError};
 
@@ -41,6 +41,7 @@ impl MarketScope {
 
 /// A kind of history row (BACKEND_API 4.4 `kinds`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum HistoryKind {
     /// `fill`.
     Fill,
@@ -98,11 +99,12 @@ pub struct HistoryQuery {
     pub limit: Option<u32>,
 }
 
-/// The order a row is about (BACKEND_API 4.4): where it is, its side, its tick and its tick's price (1.2).
+/// The order a row is about (BACKEND_API 4.4): its name, its side, its tick and its tick's price (1.2).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct HistoryOrder {
-    /// Pool or batch, and where.
-    pub order: FilledOrder,
+    /// Its name (1.2).
+    pub order: OrderName,
     /// Buy for a bid, sell for an ask.
     pub side: Side,
     /// Its tick.
@@ -114,7 +116,7 @@ pub struct HistoryOrder {
 impl HistoryOrder {
     fn read(v: &Value) -> Result<Self, WireError> {
         Ok(Self {
-            order: FilledOrder::read(wire::field(v, "order")?)?,
+            order: OrderName::read(wire::field(v, "order")?)?,
             side: side(v, "side")?,
             tick: Tick(small(v, "tick")?),
             price: wire::text_or_null(v, "price")?,
@@ -123,29 +125,27 @@ impl HistoryOrder {
 }
 
 /// A swap of the wallet's own through the router, at its last take (BACKEND_API 4.4 `swap`): the indexing service's,
-/// each side's fields none when not determined (IS ALGORITHMS 10.1).
+/// each side's fields none when not determined (IS ALGORITHMS 10.1). A side paid in the chain's native token has that
+/// token's address (1.2) as its token, and no payer or recipient, since no log names one.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Swap {
     /// Who called the router.
     pub sender: Address,
-    /// Whether the swap's token flows are known.
-    pub flows_known: Option<bool>,
-    /// The token paid in.
+    /// Whether the swap's token flows are known: when not, neither side is determined.
+    pub flows_known: bool,
+    /// The token paid in; the native token's address for native ETH.
     pub token_in: Option<Address>,
     /// Its amount, in wei.
     pub amount_in: Option<U256>,
-    /// Who paid it.
+    /// Who paid it; none for native ETH.
     pub payer: Option<Address>,
-    /// It was paid in the chain's native token.
-    pub native_in: Option<bool>,
-    /// The token paid out.
+    /// The token paid out; the native token's address for native ETH.
     pub token_out: Option<Address>,
     /// Its amount, in wei.
     pub amount_out: Option<U256>,
-    /// Who received it.
+    /// Who received it; none for native ETH.
     pub recipient: Option<Address>,
-    /// It was paid out in the chain's native token.
-    pub native_out: Option<bool>,
     /// Its takes, each as `myTrades` writes a take (4.3).
     pub takes: Vec<OwnTake>,
 }
@@ -154,15 +154,13 @@ impl Swap {
     fn read(v: &Value) -> Result<Self, WireError> {
         Ok(Self {
             sender: wire::address(v, "sender")?,
-            flows_known: flag_or_null(v, "flowsKnown")?,
+            flows_known: wire::flag(v, "flowsKnown")?,
             token_in: wire::address_or_null(v, "tokenIn")?,
             amount_in: amount_or_null(v, "amountIn")?,
             payer: wire::address_or_null(v, "payer")?,
-            native_in: flag_or_null(v, "nativeIn")?,
             token_out: wire::address_or_null(v, "tokenOut")?,
             amount_out: amount_or_null(v, "amountOut")?,
             recipient: wire::address_or_null(v, "recipient")?,
-            native_out: flag_or_null(v, "nativeOut")?,
             takes: wire::list(v, "takes")?
                 .iter()
                 .map(OwnTake::read)
@@ -173,6 +171,7 @@ impl Swap {
 
 /// A flip that grew a leg of one of the wallet's Flip to Make pairs (BACKEND_API 4.4 `flip`).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Flip {
     /// The leg, its side, tick and price.
     pub leg: HistoryOrder,
@@ -203,9 +202,10 @@ impl Flip {
 
 /// A batch call that settled fills of the wallet's sub-orders (BACKEND_API 4.4 `batch_settle`).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct BatchSettle {
-    /// The slot.
-    pub slot: Slot,
+    /// The slot, by its name (1.2, `kind` `slot`).
+    pub order: OrderName,
     /// Its sub-orders with fills settled.
     pub orders: u32,
     /// The base its bids received.
@@ -221,7 +221,7 @@ pub struct BatchSettle {
 impl BatchSettle {
     fn read(v: &Value) -> Result<Self, WireError> {
         Ok(Self {
-            slot: Slot(small(v, "slot")?),
+            order: OrderName::read(wire::field(v, "order")?)?,
             orders: small(v, "orders")?,
             base: amount_or_null(v, "base")?,
             quote: amount_or_null(v, "quote")?,
@@ -233,6 +233,7 @@ impl BatchSettle {
 
 /// What happened to a Flip to Make pair (BACKEND_API 4.4, IS EVENTS 5.6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum PairChange {
     /// `pair_hosted`: hosted.
     Hosted,
@@ -246,6 +247,7 @@ pub enum PairChange {
 
 /// A Flip to Make pair after a change (BACKEND_API 4.4, the `pair_*` kinds).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct FlipPair {
     /// `"<clone>:<pairId>"` (4.3).
     pub order_list_id: String,
@@ -285,8 +287,10 @@ impl FlipPair {
 
 /// A history row's kind and its kind's fields (BACKEND_API 4.4).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum HistoryEvent {
     /// `fill`: a fill of one of the wallet's orders.
+    #[non_exhaustive]
     Fill {
         /// The order.
         order: HistoryOrder,
@@ -298,6 +302,7 @@ pub enum HistoryEvent {
         rebate: U256,
     },
     /// `claim`: a claim of one of its orders.
+    #[non_exhaustive]
     Claim {
         /// The order.
         order: HistoryOrder,
@@ -309,6 +314,7 @@ pub enum HistoryEvent {
         rebate: U256,
     },
     /// `cancel`: a cancel of one of its orders.
+    #[non_exhaustive]
     Cancel {
         /// The order.
         order: HistoryOrder,
@@ -318,6 +324,7 @@ pub enum HistoryEvent {
         quote: Option<U256>,
     },
     /// `market`: a take of its own, not through the router.
+    #[non_exhaustive]
     Market {
         /// The take's side.
         side: Side,
@@ -337,13 +344,14 @@ pub enum HistoryEvent {
     /// `batch_settle`: a batch call that settled fills of its sub-orders.
     BatchSettle(BatchSettle),
     /// `pair_hosted`, `pair_updated`, `pair_moved`, `pair_cancelled`: a change of one of its Flip to Make pairs.
+    #[non_exhaustive]
     Pair {
         /// Which change.
         change: PairChange,
         /// The pair after it.
         pair: FlipPair,
     },
-    /// A kind this version does not know, as sent (1.1: `v1` only grows).
+    /// A kind this version does not know, as sent (1.1).
     Other(String),
 }
 
@@ -397,6 +405,7 @@ impl HistoryEvent {
 
 /// A row of a wallet's history (BACKEND_API 4.4).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct HistoryRow {
     /// `"<block>.<logIndex>.<subIndex>.<seq>"`, its key in the indexing service's list.
     pub id: String,
@@ -428,6 +437,7 @@ impl HistoryRow {
 
 /// A page of a wallet's history (BACKEND_API 4.4), newest first.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct History {
     /// The block the indexing service was read at.
     pub as_of_block: u64,
@@ -449,9 +459,4 @@ impl History {
             next: wire::text_or_null(v, "next")?,
         })
     }
-}
-
-/// A flag field, or `null`.
-fn flag_or_null(v: &Value, name: &str) -> Result<Option<bool>, WireError> {
-    super::or_null(wire::field(v, name)?, |_| wire::flag(v, name))
 }

@@ -6,9 +6,11 @@
 use alloy_primitives::B256;
 
 use crate::protocol::error::UnitsError;
-use alloy_primitives::Address;
+use alloy_primitives::{Address, U256};
 
-use crate::state::deployment::{DeploymentState, Markets, Tokens, Versions};
+use crate::state::deployment::{
+    DeploymentState, Hourly, HourlyKey, Markets, SlotKey, Slots, Tokens, Versions,
+};
 use crate::state::types::{Market, Token, Version};
 
 pub(crate) mod logs;
@@ -60,4 +62,26 @@ pub(crate) fn seed_market_for_test(
 /// The kinds of the entities the last applied block changed, in the order recorded (STATE.md 6.1, 6.2).
 pub(crate) fn last_block_kinds_for_test(state: &DeploymentState) -> Vec<u8> {
     state.last_record_kinds()
+}
+
+/// Gives the slot's records these open amounts, each index's as given (none: as it is), whatever its words hold: sums
+/// of more orders than a test can place. No block, so nothing to roll back; a later block's check of STATE.md 2 would
+/// refuse the slot.
+pub(crate) fn set_opens_for_test(
+    state: &mut DeploymentState,
+    key: SlotKey,
+    opens: [Option<U256>; 4],
+) {
+    let mut slot = state.book().slot(key).unwrap().clone();
+    for (record, open) in slot.orders.iter_mut().zip(opens) {
+        if let (Some(record), Some(open)) = (record, open) {
+            record.open = open;
+        }
+    }
+    state.install::<Slots>(key, slot).unwrap();
+}
+
+/// Puts an hourly value (ALGORITHMS.md 9.2) in the state, as a load does.
+pub(crate) fn set_hourly_for_test(state: &mut DeploymentState, key: HourlyKey, value: U256) {
+    state.install::<Hourly>(key, value).unwrap();
 }

@@ -6,8 +6,8 @@ use url::Url;
 /// An example's error: whatever failed, printed by `main`.
 pub(crate) type Error = Box<dyn std::error::Error + Send + Sync>;
 
-/// `OLO_CHAIN`: the chain id, Ethereum (1) unless set. OloBook runs on Ethereum (1), Robinhood Chain (4663) and Base
-/// (8453); a local devnet's id (31337) works with a self-hosted indexing service.
+/// `OLO_CHAIN`: the chain id, Ethereum (1) unless set. OloBook runs on Ethereum (1), BSC (56), Robinhood Chain (4663)
+/// and Base (8453); a local devnet's id (31337) works with a self-hosted indexing service.
 pub(crate) fn chain() -> Result<u64, Error> {
     Ok(var("OLO_CHAIN").unwrap_or_else(|| "1".to_owned()).parse()?)
 }

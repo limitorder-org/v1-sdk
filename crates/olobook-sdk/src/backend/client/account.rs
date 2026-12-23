@@ -1,15 +1,15 @@
 //! A wallet's account, orders, trades, history, Flip to Make pairs, Broker clones and rebates as typed reads
 //! (BACKEND_API 4.3-4.5, 5.1, 5.3, 5.4): `account`, `openOrders`, `allOrders`, `order`, `myTrades`, `history`,
 //! `openOrderList`, `brokers` and `rebates`, each of an address, each taking `minBlock` (1.4); the order reads, the
-//! history and the rebates page by the indexing service's cursors (1.6).
+//! history and the rebates page by the indexing service's cursors (1.6), the clones by their addresses (5.3).
 
 use alloy_primitives::Address;
 use olobook_core::protocol::ids::MarketId;
 
 use super::BackendSource;
 use crate::backend::types::{
-    Account, Brokers, History, HistoryQuery, MarketScope, MyTrades, Order, OrderLists, OrderLookup,
-    OrderPage, Orders, Rebates, Viewed,
+    Account, BrokerPage, Brokers, History, HistoryQuery, MarketScope, MyTrades, Order, OrderLists,
+    OrderLookup, OrderPage, Orders, Rebates, Viewed,
 };
 use crate::error::BackendError;
 use crate::wire;
@@ -42,13 +42,21 @@ fn history_query(who: Address, query: HistoryQuery) -> Vec<(&'static str, String
 }
 
 impl BackendSource {
-    /// `GET account` (BACKEND_API 5.1): every token the wallet holds anywhere or has orders in.
+    /// `GET account` (BACKEND_API 5.1): a row for each of `tokens`, 1 to 100 token addresses, or with none for every
+    /// token the indexing service lists for the wallet and the tokens of the markets, the first 1,000 by token id. One
+    /// that is neither a market's nor listed for the wallet is refused (`400`, `-1100`, `details.param` `tokens`).
     pub async fn account(
         &self,
         who: Address,
+        tokens: &[Address],
         min_block: Option<u64>,
     ) -> Result<Viewed<Account>, BackendError> {
-        let body = self.get("account", &[address(who)], min_block).await?;
+        let mut q = vec![address(who)];
+        if !tokens.is_empty() {
+            let tokens: Vec<String> = tokens.iter().map(|t| wire::write_address(*t)).collect();
+            q.push(("tokens", tokens.join(",")));
+        }
+        let body = self.get("account", &q, min_block).await?;
         Ok(Viewed::read(&body, Account::read)?)
     }
 
@@ -81,10 +89,8 @@ impl BackendSource {
     }
 
     /// `GET order` (BACKEND_API 4.3): one of the wallet's orders of `market`, and the block it was read at. One it does
-    /// not find is `404 -2013`. A batch sub-order is named with its `version` and its `maker`, the wallet or one of its
-    /// Broker clones: a `maker` that is another account answers `400 -1100`, and so does a lookup that more than one
-    /// order matches, which the backend never answers with one of them. A hosted API that predates those parameters
-    /// refuses them.
+    /// not find is `404 -2013`; a `version` the market does not have, an `orderId` of another market and a `maker` that
+    /// is another account are `400 -1100`.
     pub async fn order(
         &self,
         who: Address,
@@ -94,7 +100,11 @@ impl BackendSource {
     ) -> Result<(u64, Order), BackendError> {
         let mut q = vec![address(who), ("marketId", market.0.to_string())];
         match at {
-            OrderLookup::Pool { order_id } => q.push(("orderId", wire::write_amount(order_id))),
+            OrderLookup::Id { order_id } => q.push(("orderId", wire::write_word(order_id))),
+            OrderLookup::Pool { version, pos } => {
+                q.push(("version", version.0.to_string()));
+                q.push(("pos", pos.0.to_string()));
+            }
             OrderLookup::Batch {
                 version,
                 maker,
@@ -126,14 +136,17 @@ impl BackendSource {
         Ok(MyTrades::read(&body)?)
     }
 
-    /// `GET brokers` (BACKEND_API 5.3): the wallet's Broker clones, its one-click accounts and hostings, with their
-    /// strategies and their delegates' seats, as the indexing service holds them.
+    /// `GET brokers` (BACKEND_API 5.3): a page of the wallet's Broker clones by address, its one-click accounts and
+    /// hostings, with their strategies and their delegates' seats, as the indexing service holds them.
     pub async fn brokers(
         &self,
         who: Address,
+        page: BrokerPage,
         min_block: Option<u64>,
     ) -> Result<Viewed<Brokers>, BackendError> {
-        let body = self.get("brokers", &[address(who)], min_block).await?;
+        let mut q = vec![address(who)];
+        q.extend(page.parameters());
+        let body = self.get("brokers", &q, min_block).await?;
         Ok(Viewed::read(&body, Brokers::read)?)
     }
 

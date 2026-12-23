@@ -42,7 +42,7 @@ pub enum ApplyError {
         /// The check it failed (boxed: its amounts make it far larger than any other error's fields).
         check: Box<Check>,
     },
-    /// A book log whose amounts leave 256 bits (EVENTS.md 1.1).
+    /// A book log that takes an amount the book holds too past 256 bits (EVENTS.md 1.5).
     #[error("book log {at}: {source}")]
     Arithmetic {
         /// The log.
@@ -127,7 +127,8 @@ pub enum InputFault {
     },
 }
 
-/// Why a rollback or a finalization was refused. The state is unchanged.
+/// Why a rollback, a finalization, a read of the rows written or a block's undo record was refused. The state is
+/// unchanged.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum UndoError {
     /// The journal holds no record of a block the rollback would undo.
@@ -149,6 +150,15 @@ pub enum UndoError {
     WritesDropped {
         /// The last block whose writes are not held.
         through: u64,
+    },
+    /// A block's undo record the state cannot make: a warm range list shorter than the length the journal holds of it
+    /// (STATE.md 6.2), which breaks an invariant: a defect of the reducer. No record is given.
+    #[error("block {block}'s undo record breaks an invariant: {what}")]
+    BrokenInvariant {
+        /// The block.
+        block: u64,
+        /// The invariant.
+        what: &'static str,
     },
     /// A finalized block above the cursor.
     #[error("block {block} is above the cursor block {cursor}")]
@@ -185,6 +195,37 @@ pub enum AmendError {
     NoToken {
         /// The token.
         token_id: TokenId,
+    },
+    /// Metadata as a change of a block before the one that registered the token.
+    #[error("token {token_id} was registered in block {registered}, after block {block}")]
+    BeforeRegistration {
+        /// The token.
+        token_id: TokenId,
+        /// The block the change was for.
+        block: u64,
+        /// The block that registered the token.
+        registered: u64,
+    },
+    /// Metadata as a change of a block committed already: its rows and its undo record are written, and the state does
+    /// not hold them.
+    #[error(
+        "block {block} is committed: the state holds the rows of the blocks after {through} only"
+    )]
+    Committed {
+        /// The block the change was for.
+        block: u64,
+        /// The last block whose rows the state does not hold.
+        through: u64,
+    },
+    /// Metadata as a change of a block after which another block changed the token.
+    #[error("token {token_id} was changed in block {later}, after block {block}")]
+    ChangedLater {
+        /// The token.
+        token_id: TokenId,
+        /// The block the change was for.
+        block: u64,
+        /// The later block that changed it.
+        later: u64,
     },
     /// A value the state cannot hold.
     #[error("{0}")]

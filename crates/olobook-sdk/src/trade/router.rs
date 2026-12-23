@@ -1,6 +1,6 @@
 //! Routes (OLO_ROUTER, "Routes", "How an SDK builds a swap"; BACKEND_API 3.3: routing is left to thick SDKs): the
 //! engine's search on the followed state, the router's context taken from the SDK's configuration and the followed
-//! state's time. v1 signs no `swapRoute` (TRANSACTIONS 3: a route's hops add checks of their own, left out of v1), so a
+//! state's time. v1 signs a `swapRoute` of one hop alone, a take with flips (TRANSACTIONS 3, "One take in v1"), so a
 //! plan of more than one take is a preview; a plan of one take is a router `swap`.
 
 use std::sync::Arc;

@@ -264,7 +264,7 @@ impl DeploymentState {
                 None
             },
         });
-        flows::merge(&mut applying.flows, out.flows, at)?;
+        flows::merge(&mut applying.flows, out.flows);
         applying.touched.extend(out.touched);
         tx.rows.extend(out.rows);
         for (key, maker, incarnation) in out.placed {
@@ -385,7 +385,8 @@ fn dispatch(
         }
         BookEvent::Withdraw(event) => {
             settings::touch_balance(state, out, event.user, event.token);
-            flows::withdrawn(state, at, out, event)
+            flows::withdrawn(state, out, event);
+            Ok(())
         }
         BookEvent::Flash(event) => {
             settings::touch_balance(state, out, event.borrower, event.token);

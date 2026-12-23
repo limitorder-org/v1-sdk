@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 
 use crate::engine::build::{BuildContext, BuildError, Enforced, Need, build};
 use crate::engine::fixtures::*;
+use crate::engine::gas::GasPrices;
 use crate::engine::overlay::Overlay;
 use crate::protocol::calls::{BookCall, BrokerCall, Call};
 use crate::protocol::ids::{MarketId, TokenId};
@@ -21,6 +22,7 @@ fn ctx() -> BuildContext {
         weth: None,
         fee_on_transfer: BTreeSet::new(),
         seed: 9,
+        gas: GasPrices::default(),
     }
 }
 
@@ -35,7 +37,9 @@ fn intent(action: Action, via: Option<Address>) -> Intent {
         release: None,
         approval: ApprovalMode::Exact,
         native_in: false,
-        unwrap_out: false,
+        native_out: false,
+        recipient: None,
+        max_flips: None,
     }
 }
 

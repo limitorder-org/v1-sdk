@@ -17,7 +17,8 @@ sources are cited by their path in `v1-periphery`: OLO_INDEXING, or OI, is `docs
 named alone (Broker, BrokerFactory, FlipStrategy, FlipStrategyFactory, OloRouter) is its source under `src/`. The core
 is `v1-core`. TRANSACTIONS and BACKEND_API are this repository's `docs/spec/TRANSACTIONS.md` and
 `docs/spec/BACKEND_API.md`: the backend's transaction building (sections 1 to 5) and its API, copied from the backend's
-specification.
+specification with the API's changelog, `docs/spec/API_CHANGELOG.md`, and its OpenAPI 3.1 document,
+`docs/spec/openapi.json`.
 
 ## The crates
 
@@ -34,12 +35,12 @@ specification.
   (`olobook-sdk/<version>`; `with_user_agent` on each client sets another); an indexing service at an `https` address
   streams over TLS (`wss`); every request has time limits, a connect's and a request's among them (`backend::Timeouts`,
   `indexer::Timeouts` and `rpc::Timeouts`, which `with_timeouts` on each client sets), and a request past its limit is a
-  `Timeout` error; and an answer that is not a success is an error with its status, the API's error when the body is
-  one, else the start of the body. `BackendError` and `IndexerError` gained that `Status` variant, and `BackendError`
-  and `RpcError` a `Timeout` variant, while the crate stayed at version 0.2.0 (it is used by git commit): a `match` that
-  names every variant of one of them needs an arm for each. At 0.3.0 `SdkError` gained `NotSynced`, a build asked of
-  a view at or above a block that the view has not reached (`Client::prepare_at`, `BackendSource::build_at`;
-  BACKEND_API 1.4), and `BackendError::Api` its `details`.
+  `Timeout` error; and an answer that is not a success is an error with its status, the API's error, `details`
+  included, when the body is one, else the start of the body. Every quote, build and read takes a `min_block`, the least
+  block its view may be at (BACKEND_API 1.4): `SdkError::NotSynced` says that a quote's or a build's has not reached it.
+  A client reads the fields and values it knows and skips the rest (BACKEND_API 1.1), and the types that may grow with
+  the API, its answers, its stream's events and the errors, are `#[non_exhaustive]`: a `match` on one keeps an arm for
+  what a later version adds.
 - **`crates/olobook-conformance`**: tests only, holding the core to the frozen data of `testdata/`.
 
 The indexing service depends on `olobook-core` alone, the backend on `olobook-sdk`. Both pin a commit of this
@@ -65,7 +66,7 @@ What each version changes for a caller is in [CHANGELOG.md](CHANGELOG.md), newes
 `crates/olobook-sdk/examples/` holds one example per task, in each mode: the thin ones read the hosted API
 (`https://api.limitorder.org`), the thick ones follow an indexing service you run yourself (`v1-indexing-service`).
 Each file's header gives its command and the environment it reads; `OLO_CHAIN` picks the chain: 1 (Ethereum, the
-default), 4663 (Robinhood Chain) or 8453 (Base).
+default), 56 (BSC), 4663 (Robinhood Chain) or 8453 (Base).
 
 | Example          | Mode  | What it does                                                                                               |
 | ---------------- | ----- | ---------------------------------------------------------------------------------------------------------- |
@@ -97,7 +98,7 @@ indexing service it follows (`ChainConfig::from_source`, with the router's WETH)
 approve needs a reset to 0 first (TRANSACTIONS 4) by simulating the approve on your node, keeps them for its life, and
 draws each build's position seed itself (`trade::ThickOptions`). With `--send` they place the order with the key in
 `PRIVATE_KEY` (its address is printed, never the key) and cancel it right after, the cancel built from a view at or
-above the block the order landed in (`Client::prepare_at`; a thick client waits for its state with
+above the block the order landed in (`min_block` of `Client::prepare`; a thick client waits for its state with
 `IndexerSource::wait_for_block`). OloBook's chains are mainnets, so that spends gas and needs the order's tokens. The
 gate runs the read-only examples against mock services (`crates/olobook-sdk/tests/examples.rs`), so an example that no
 longer matches the SDK or the APIs fails it.
@@ -119,10 +120,8 @@ user confirms again. `aws_kms` places `thin_order`'s order with a key in AWS KMS
 AWS_KMS_KEY_ID=… cargo run -p olobook-sdk --features alloy --example aws_kms -- --send
 ```
 
-`Signer` changed at version 0.3.0: its `sign_hash(hash)` became `sign_transaction(tx)`, since a hardware wallet signs no
-bare hash, so a signer of your own implements the new method. alloy's signer crates bring k256 0.13, and with it
-crypto-bigint 0.5, whose advisory (RUSTSEC-2026-0387) `deny.toml` ignores for them alone until alloy moves to k256 0.14;
-without the feature, neither is in the build.
+alloy's signer crates bring k256 0.13, and with it crypto-bigint 0.5, whose advisory (RUSTSEC-2026-0387) `deny.toml`
+ignores for them alone until alloy moves to k256 0.14; without the feature, neither is in the build.
 
 ## Layers
 
@@ -176,7 +175,7 @@ and the minimum Rust version; no test passes without a file it needs. It needs:
 
 ## Contributing
 
-[CONTRIBUTING.md](CONTRIBUTING.md) holds the code rules (R1 to R31), each with what enforces it.
+[CONTRIBUTING.md](CONTRIBUTING.md) holds the code rules (R1 to R32), each with what enforces it.
 
 ## Licence
 

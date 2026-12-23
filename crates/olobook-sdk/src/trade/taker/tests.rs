@@ -1,73 +1,87 @@
-//! `GET quote`'s parameters (BACKEND_API 3.2, 3.4) and the makers a thin quote can leave out (TRANSACTIONS 3, "Own
-//! orders").
+//! What a backend is asked for a take, the intent made of the same request, and the makers a thin quote can leave out
+//! (BACKEND_API 3.2-3.4; TRANSACTIONS 3, "Own orders").
 
 use alloy_primitives::{Address, U256};
+use olobook_core::protocol::ids::MarketId;
 
 use super::*;
 
-/// Spec: BACKEND_API 3.4 (parameters: market, `side`, `quantity` or `quoteOrderQty`, `timeInForce`, `funding`,
-/// `slippageBps`); BACKEND_API 3.2 (a buy of base is exact out on `quantity`, a sell for quote exact out on
-/// `quoteOrderQty`)
+/// Spec: BACKEND_API 3.2 (a buy of base is exact out on `quantity`, a sell for quote exact out on `quoteOrderQty`, a
+/// buy for quote exact in on `quoteOrderQty`, a sale of base exact in on `quantity`), 3.4 (`FOK` for an exact output,
+/// `IOC` or `FOK` for an exact input; `from`, and `via` a clone of it: the maker whose orders the quote leaves out, as
+/// its build does), 3.3 (`maxFlips` is read with `funding` `wallet` alone, and a build is given its quote's), 3.1 (a
+/// clone takes no funding from the wallet)
 #[test]
-fn a_quote_names_the_request_as_the_api_does() {
-    let q = quote_query(
-        MarketId(3),
-        Fixed::BaseOut(U256::from(1_500u64)),
-        true,
-        Funding::BookThenWallet,
-        Some(50),
-        None,
-    );
-    let want: Vec<(&str, String)> = vec![
-        ("marketId", "3".into()),
-        ("side", "BUY".into()),
-        ("quantity", "1500".into()),
-        ("timeInForce", "FOK".into()),
-        ("funding", "book_then_wallet".into()),
-        ("slippageBps", "50".into()),
+fn a_query_and_an_intent_ask_the_same_of_a_request() {
+    let x = U256::from(1_500u64);
+    let cases = [
+        (
+            Fixed::BaseOut(x),
+            Side::Buy,
+            Amount::Quantity(x),
+            TimeInForce::Fok,
+        ),
+        (
+            Fixed::QuoteOut(x),
+            Side::Sell,
+            Amount::QuoteOrderQty(x),
+            TimeInForce::Fok,
+        ),
+        (
+            Fixed::QuoteIn(x),
+            Side::Buy,
+            Amount::QuoteOrderQty(x),
+            TimeInForce::Ioc,
+        ),
+        (
+            Fixed::BaseIn(x),
+            Side::Sell,
+            Amount::Quantity(x),
+            TimeInForce::Ioc,
+        ),
     ];
-    assert_eq!(q, want);
-    let sell = quote_query(
-        MarketId(3),
-        Fixed::QuoteOut(U256::from(7u64)),
-        false,
-        Funding::Wallet,
-        None,
-        None,
-    );
-    assert_eq!(
-        sell,
-        vec![
-            ("marketId", "3".to_owned()),
-            ("side", "SELL".to_owned()),
-            ("quoteOrderQty", "7".to_owned()),
-            ("timeInForce", "IOC".to_owned()),
-            ("funding", "wallet".to_owned()),
-        ]
-    );
-}
-
-/// Spec: BACKEND_API 3.4 (`from`, and `via` a clone of `from`, only with `from`; addresses lowercase, 1.2);
-/// TRANSACTIONS 3 ("Own orders": the request's maker is the wallet, or the clone it goes `via`)
-#[test]
-fn a_makers_quote_names_its_wallet_and_the_clone_it_goes_via() {
-    let (wallet, clone) = (Address::repeat_byte(0xab), Address::repeat_byte(0xcd));
-    let sell = Fixed::BaseIn(U256::from(9u64));
-    let query = |via| {
-        let maker = Some(QuoteMaker { from: wallet, via });
-        quote_query(MarketId(2), sell, false, Funding::Wallet, None, maker)
-    };
-    let mut want: Vec<(&str, String)> = vec![
-        ("marketId", "2".into()),
-        ("side", "SELL".into()),
-        ("quantity", "9".into()),
-        ("timeInForce", "IOC".into()),
-        ("funding", "wallet".into()),
-        ("from", format!("0x{}", "ab".repeat(20))),
-    ];
-    assert_eq!(query(None), want);
-    want.push(("via", format!("0x{}", "cd".repeat(20))));
-    assert_eq!(query(Some(clone)), want);
+    let from = Address::repeat_byte(0xab);
+    let clone = Some(Address::repeat_byte(0xcd));
+    for (fixed, side, amount, tif) in cases {
+        let mut req = TakeRequest::new(MarketId(3), fixed, None);
+        for (funding, via, flips, named) in [
+            (Funding::Wallet, None, 0, Some(0)),
+            (Funding::Wallet, None, 5, Some(5)),
+            (Funding::BookThenWallet, clone, 5, None),
+            (Funding::BookOnly, None, 0, None),
+        ] {
+            let maker = QuoteMaker { from, via };
+            req.max_flips = flips;
+            let asked = query(&req, Some(maker), funding, Some(50));
+            let want = QuoteQuery {
+                time_in_force: Some(tif),
+                funding,
+                slippage_bps: Some(50),
+                max_flips: named,
+                maker: Some(maker),
+                ..QuoteQuery::new(MarketId(3), side, amount)
+            };
+            assert_eq!(asked, want);
+            for order_type in [OrderType::Market, OrderType::Limit] {
+                let intent = intent_of(1, maker, &req, funding, order_type);
+                let order = Action::Order {
+                    side,
+                    order_type,
+                    time_in_force: Some(tif),
+                    amount,
+                };
+                assert_eq!((intent.from, intent.via), (from, via));
+                assert_eq!((intent.market, intent.action), (MarketId(3), order));
+                assert_eq!((intent.funding, intent.max_flips), (funding, named));
+            }
+        }
+        // An exact input sent whole or not at all.
+        req.fok = true;
+        assert_eq!(
+            query(&req, None, Funding::Wallet, None).time_in_force,
+            Some(TimeInForce::Fok)
+        );
+    }
 }
 
 /// Spec: BACKEND_API 3.4 (a quote with `from` leaves out the orders of the request's maker, the wallet or the clone it

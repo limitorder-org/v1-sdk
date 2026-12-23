@@ -49,11 +49,11 @@ CI runs exactly it.
 - **R18.** Amounts use checked arithmetic, and every rounding function is named by its direction (`quote_down`,
   `quote_up`, `fee_down`, `floor`, `ceil`). A computation that would overflow is an error, never a value clamped to a
   bound or made up: no `saturating_*` or `wrapping_*` call stands in for a checked one. One is kept only with a
-  comment beside it saying why its bound cannot be crossed (a value checked a line above, a constant) or that wrapping
-  is the defined arithmetic (the hashes are sums modulo 2^256); a capacity hint or an error's field may saturate with
-  that comment. Prefer a few checked helpers over an `#[expect]` at each use. `markers.sh` prints the core's
-  saturating and wrapping calls. _clippy (`arithmetic_side_effects`, `cast_*`, core); check.sh (`markers.sh`);
-  review_
+  comment beside it saying why its bound cannot be crossed (a value checked a line above, a constant) or that it is the
+  defined arithmetic: the hashes are sums modulo 2^256, and an amount or a count no contract holds is held at its bound
+  (EVENTS.md 1.5), by `held_add` and `held_next` alone. A capacity hint or an error's field may saturate with that
+  comment. Prefer a few checked helpers over an `#[expect]` at each use. `markers.sh` prints the core's saturating and
+  wrapping calls. _clippy (`arithmetic_side_effects`, `cast_*`, core); check.sh (`markers.sh`); review_
 - **R19.** Outside tests: no `unwrap`, `expect`, `panic!`, `todo!`, `unimplemented!`, `dbg!`, `print!`, and no indexing
   or slicing that can panic in the core. _clippy_
 - **R20.** Lints are silenced only with `#[expect(lint, reason = "...")]`, never `#[allow]`; `#[ignore]` carries its

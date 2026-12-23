@@ -49,6 +49,17 @@ pub enum RecordError {
         /// The block.
         block: u64,
     },
+    /// A record whose warm range list before the block is empty, is no beginning of the state's list, or is shorter than
+    /// the one in an older record (STATE.md 7, step 6): a list only grows (EVENTS.md 4.5), an empty one does not exist
+    /// (STATE.md 6.1), and `Absent` counts as the list of length 0.
+    #[error(
+        "a warm range list in the undo record of block {block} is empty, is no beginning of the state's, or is shorter \
+         than an older record's"
+    )]
+    WarmRanges {
+        /// The block.
+        block: u64,
+    },
     /// A journal loaded into a state that has one.
     #[error("the state's journal is not empty")]
     NotEmpty,
@@ -83,6 +94,9 @@ pub(crate) trait Entity {
         new: Option<&Self::Value>,
     );
 }
+
+/// The kind of a version's warm range list (STATE.md 6.2).
+const WARM_RANGES: u8 = 6;
 
 /// No view follows the kind.
 fn no_views<K, V>(_: &mut Views, _: K, _: Option<&V>, _: Option<&V>) {}
@@ -140,6 +154,9 @@ macro_rules! entities {
                 #[doc = concat!("Kind ", stringify!($kind), ".")]
                 $name($key, Option<Box<Entry<$value>>>),
             )+
+            /// Kind 6 as the journal holds it (STATE.md 6.2): the list grew, and its value before is its first ranges,
+            /// this many, with their terms; none is `Absent`.
+            WarmGrown(VersionKey, usize, Terms),
         }
 
         /// An entity's identity: its kind and key.
@@ -156,6 +173,7 @@ macro_rules! entities {
             pub(super) fn entity(&self) -> EntityKey {
                 match self {
                     $(Self::$name(key, _) => EntityKey::$name(*key),)+
+                    Self::WarmGrown(key, ..) => EntityKey::WarmRanges(*key),
                 }
             }
 
@@ -164,17 +182,29 @@ macro_rules! entities {
             pub(crate) fn kind(&self) -> u8 {
                 match self {
                     $(Self::$name(..) => $kind,)+
+                    Self::WarmGrown(..) => WARM_RANGES,
                 }
             }
 
-            /// Its form in an undo record (STATE.md 6.2): kind, key and value encodings.
-            pub(crate) fn to_record(&self) -> MemoryChange {
+            /// Its form in an undo record (STATE.md 6.2): kind, key and value encodings. `tables` are the state's, whose
+            /// warm range lists begin with what the journal holds the length of; a list shorter than that breaks an
+            /// invariant, and no change is made.
+            pub(crate) fn to_record(&self, tables: &Tables) -> Result<MemoryChange, &'static str> {
                 match self {
-                    $(Self::$name(key, previous) => MemoryChange {
+                    $(Self::$name(key, previous) => Ok(MemoryChange {
                         kind: $kind,
                         key: encode(key),
                         previous: previous.as_ref().map(|entry| encode(&entry.value)),
-                    },)+
+                    }),)+
+                    Self::WarmGrown(key, len, _) => {
+                        let before = (tables.book.warm_ranges(*key).get(..*len))
+                            .ok_or("a warm range list is shorter than the length its journal holds")?;
+                        Ok(MemoryChange {
+                            kind: WARM_RANGES,
+                            key: encode(key),
+                            previous: (!before.is_empty()).then(|| encode(before)),
+                        })
+                    }
                 }
             }
 
@@ -201,6 +231,7 @@ macro_rules! entities {
             pub(super) fn restore(self, state: &mut super::DeploymentState) {
                 match self {
                     $(Self::$name(key, previous) => state.put::<$name>(key, previous.map(|entry| *entry)),)+
+                    Self::WarmGrown(key, len, terms) => state.shorten_warm(key, len, terms),
                 }
             }
         }
@@ -239,7 +270,8 @@ entities! {
     4 Markets: MarketId => Market, |t| t.book.markets, |_k, v| ok(hash::market_terms(v)), images::market_rows, no_views;
     /// Kind 5: a version, without its warm ranges, positions and slots.
     5 Versions: VersionKey => Version, |t| t.book.versions, |k, v| ok(hash::version_terms(k, v)), images::version_rows, no_views;
-    /// Kind 6: a version's warm range list; an empty one does not exist.
+    /// Kind 6: a version's warm range list; an empty one does not exist. A block grows it through `append_warm`, never
+    /// `set`, and the journal holds it as `Change::WarmGrown`.
     6 WarmRanges: VersionKey => Vec<WarmRange>, |t| t.book.warm_ranges, |k, v| ok(hash::warm_terms(k, v)), |k, v: &Vec<WarmRange>| images::warm_rows(k, v), no_views;
     /// Kind 7: a position's latest record.
     7 Positions: PositionKey => PoolOrder, |t| t.book.positions, |k, v| hash::position_terms(k, v), images::position_rows, Views::reindex_position;

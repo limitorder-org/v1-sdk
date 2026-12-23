@@ -2,7 +2,7 @@
 //! service over devnet-full on a paused clock, so a wait is told from none by what happens while the clock stands
 //! still: a close 1012 resumes at once after the last applied block, once per close; a resume that then fails, a 1012
 //! on a connection begun less than `reconnect` before, and a close 1013 wait `reconnect`; a close 4410 loads the
-//! snapshot again.
+//! snapshot again. And a source stopped during such a wait ends at once.
 
 #![cfg(test)]
 
@@ -207,4 +207,35 @@ async fn a_close_4410_still_loads_the_snapshot_again() {
     assert_eq!(mock.snapshots.load(Relaxed), 2);
     assert_eq!(source.read(|s| s.hashes().book).unwrap(), oracle);
     shut_down(source).await;
+}
+
+/// Spec: `IndexerSource`'s own rule, which no document sets (`indexer/source/follow.rs`, "Ends"): a source shut down, or
+/// dropped, while it waits, for its next stream or for the next try of a reload that failed, ends with the clock
+/// standing still, before the wait is over
+#[tokio::test]
+async fn a_source_stopped_during_a_wait_ends_at_once() {
+    for (code, dropped) in [(1013, false), (1013, true), (4410, false), (4410, true)] {
+        let mock = Mock::devnet(SNAPSHOT, EVENTS_UNTIL, Fault::None);
+        let (source, _) = following(&mock).await;
+        // The reload's first try, which begins at once, fails.
+        mock.failing.store(1, Relaxed);
+        close(&mock, code);
+        let tries = if code == 4410 { 2 } else { 1 };
+        until("the reload's first try", || {
+            mock.snapshot_arrivals.lock().unwrap().len() == tries
+        })
+        .await;
+        settle().await;
+        let events = source.subscribe();
+        if dropped {
+            drop(source);
+        } else {
+            shut_down(source).await;
+        }
+        // Its follower holds the last sender of its events.
+        until("the follower's end", || events.is_closed()).await;
+        let served = mock.snapshots.load(Relaxed);
+        assert_eq!((streams(&mock), served), (1, 1), "{code}");
+        tokio::time::resume();
+    }
 }

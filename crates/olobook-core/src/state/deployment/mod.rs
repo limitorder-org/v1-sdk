@@ -207,7 +207,8 @@ impl DeploymentState {
         })
     }
 
-    /// The state's hashes, kept up to date by every write.
+    /// The state's hashes after its cursor's block, kept up to date by every write; the terms of a version's warm
+    /// ranges, which cover the whole list, once a block that grew it is applied.
     pub fn hashes(&self) -> StateHashes {
         self.hashes
     }

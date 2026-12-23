@@ -14,8 +14,8 @@ use alloy_primitives::{Address, B256, address};
 use listeners::{full_backlog, unanswering};
 use olobook_sdk::error::{IndexerError, TimedOut};
 use olobook_sdk::indexer::{
-    IndexerClient, IndexerHead, IndexerOptions, IndexerSource, ServiceStatus, SourceEvent,
-    SourceStatus, Timeouts, View,
+    IndexerClient, IndexerHead, IndexerOptions, IndexerSource, ReloadReason, ServiceStatus,
+    SourceEvent, SourceStatus, Timeouts, View,
 };
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
@@ -132,8 +132,8 @@ async fn a_block_whose_hash_fails_is_undone_and_reads_keep_the_last_good_block_t
 
 /// Spec: STATE.md 9.1 (a state whose hash differs is reloaded); BACKEND_API 1.4, 1.5, 1.7 (during a reload builds
 /// answer 503 and reads keep the old view; one past its grace makes the chain `reload_too_long`); `IndexerSource`'s own
-/// rule, which no document sets (`indexer/source.rs`: a reload that fails stays `Reloading` and is tried again with a
-/// backoff, the old state applying no block meanwhile); IS API 4.1 (a snapshot answered 503); the oracle's book hashes
+/// rule, which no document sets (`indexer/source/follow.rs`: a reload that fails stays `Reloading` and is tried again
+/// with a backoff, the old state applying no block meanwhile); IS API 4.1 (a snapshot answered 503); the oracle's hashes
 #[tokio::test]
 async fn a_failed_reload_is_tried_again_with_a_growing_wait_and_the_old_state_follows_nothing() {
     let mock = Mock::devnet(SNAPSHOT, EVENTS_UNTIL, Fault::WrongHash);
@@ -486,10 +486,12 @@ async fn a_new_generation_is_caught_up_aside_and_swapped_in_at_once() {
         generation: 8,
         block: last,
     };
-    assert_eq!(
-        seen,
-        vec![SourceEvent::Reloading { generation: 7 }, reloaded]
-    );
+    let reloading = SourceEvent::Reloading {
+        generation: 7,
+        block: last,
+        reason: ReloadReason::Asked,
+    };
+    assert_eq!(seen, vec![reloading, reloaded]);
     assert!(!samples.is_empty(), "the reload takes a while");
     let since = match samples[0].1 {
         SourceStatus::Reloading { since } => since,

@@ -35,7 +35,8 @@ pub fn text<'a>(v: &'a Value, name: &str) -> Result<&'a str, WireError> {
         .ok_or_else(|| wrong(name, "not a string"))
 }
 
-/// A number field below 2^53.
+/// An unsigned number field: any JSON number of 64 bits, though the indexing service writes none of 2^53 or more (IS
+/// API 1.2). The backend writes a seat without an end as `u64::MAX` (BACKEND_API 5.3).
 pub fn number(v: &Value, name: &str) -> Result<u64, WireError> {
     field(v, name)?
         .as_u64()
@@ -120,7 +121,7 @@ pub fn parse_hash(s: &str) -> Option<B256> {
         .flatten()
 }
 
-/// A word written as a hash (STATE.md 9.1's hashes, words of 256 bits).
+/// A word of 256 bits, 64 hex digits (STATE.md 9.1's hashes, BACKEND_API 1.2's `orderId`).
 pub fn word(v: &Value, name: &str) -> Result<U256, WireError> {
     Ok(U256::from_be_bytes(hash(v, name)?.0))
 }
@@ -158,6 +159,11 @@ pub fn write_address(a: Address) -> String {
 /// A hash as the API writes it.
 pub fn write_hash(h: B256) -> String {
     format!("{h:#x}")
+}
+
+/// A word of 256 bits as the API writes it, 64 hex digits: a pool order's `orderId` (BACKEND_API 1.2).
+pub fn write_word(v: U256) -> String {
+    write_hash(B256::from(v))
 }
 
 #[cfg(test)]

@@ -4,20 +4,23 @@
 
 use alloy_primitives::{Address, B256, U256};
 use olobook_core::protocol::ids::{MarketId, Pos, Slot, Tick, VersionNo};
-use olobook_core::protocol::intent::Side;
+use olobook_core::protocol::intent::{OrderRef, Side};
 use serde_json::Value;
 
-use super::{amount_or_null, later_field, owned, small, small_or_null};
+use super::{amount_or_null, or_null, small, small_or_null};
 use crate::wire::{self, WireError};
 
-/// An order's kind (BACKEND_API 4.3 `kind`).
+/// An order's kind (BACKEND_API 1.2, "An order's name").
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum OrderKind {
     /// `pool`: a pool order, by its position.
     Pool,
     /// `batch`: a batch sub-order, by its slot and index.
     Batch,
-    /// A value this version does not know, as sent (1.1: `v1` only grows).
+    /// `slot`: a slot whole, a batch settle's (4.4, 5.4).
+    Slot,
+    /// A value this version does not know, as sent (1.1).
     Other(String),
 }
 
@@ -26,13 +29,63 @@ impl OrderKind {
         Ok(match wire::text(v, "kind")? {
             "pool" => Self::Pool,
             "batch" => Self::Batch,
+            "slot" => Self::Slot,
             other => Self::Other(other.to_owned()),
         })
     }
 }
 
+/// An order's name, `order` (BACKEND_API 1.2): the version it rests in, and what its kind names it by.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct OrderName {
+    /// Pool, batch or slot.
+    pub kind: OrderKind,
+    /// The version of its market it rests in.
+    pub version: VersionNo,
+    /// A pool order's position.
+    pub pos: Option<Pos>,
+    /// A sub-order's or a whole slot's slot.
+    pub slot: Option<Slot>,
+    /// A sub-order's index in its slot.
+    pub index: Option<u8>,
+}
+
+impl OrderName {
+    /// `{ kind, version, pos, slot, index }`, the fields its kind does not have null.
+    pub fn read(v: &Value) -> Result<Self, WireError> {
+        Ok(Self {
+            kind: OrderKind::read(v)?,
+            version: VersionNo(small(v, "version")?),
+            pos: small_or_null(v, "pos")?.map(Pos),
+            slot: small_or_null(v, "slot")?.map(Slot),
+            index: small_or_null(v, "index")?,
+        })
+    }
+
+    /// The order as an intent names it, so that a name read in an answer goes into a build (1.2); none for a kind this
+    /// version does not know, or without a field its kind has.
+    pub fn order(&self) -> Option<OrderRef> {
+        let version = self.version;
+        match self.kind {
+            OrderKind::Pool => self.pos.map(|pos| OrderRef::Pool { version, pos }),
+            OrderKind::Batch => self
+                .slot
+                .zip(self.index)
+                .map(|(slot, index)| OrderRef::Batch {
+                    version,
+                    slot,
+                    index,
+                }),
+            OrderKind::Slot => self.slot.map(|slot| OrderRef::Slot { version, slot }),
+            OrderKind::Other(_) => None,
+        }
+    }
+}
+
 /// An order's status (BACKEND_API 4.3 `status`).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum OrderStatus {
     /// `NEW`: open, nothing filled.
     New,
@@ -72,8 +125,9 @@ pub(super) fn side(v: &Value, name: &str) -> Result<Side, WireError> {
 
 /// A wallet's order (BACKEND_API 4.3): its type and time in force are always `LIMIT` and `GTC`, a resting order's.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Order {
-    /// A pool order's id, `pos | tag << 206` (OLO_INDEXING 1.4); none for a sub-order.
+    /// A pool order's id, `pos | tag << 206` (1.2; OLO_INDEXING 1.4); none for a sub-order.
     pub order_id: Option<U256>,
     /// Its market.
     pub market_id: MarketId,
@@ -106,18 +160,16 @@ pub struct Order {
     pub claimable: U256,
     /// Its creation's block time, unix milliseconds.
     pub time: u64,
-    /// Its close's, or its creation's while it is open.
-    pub update_time: u64,
+    /// Its close's; none while it is open.
+    pub closed_time: Option<u64>,
     /// Its creation's transaction.
     pub tx: B256,
-    /// The account holding it, the wallet or one of its Broker clones (IS API 3.1); none from a backend that predates
-    /// it (1.1).
-    pub maker: Option<Address>,
+    /// The account holding it, the wallet or one of its Broker clones (IS API 3.1).
+    pub maker: Address,
     /// A flip of its pair would claim its fill now (IS ALGORITHMS 7.3); false for an order that is no Flip to Make
-    /// leg, none from a backend that predates it (1.1).
-    pub flip_pending: Option<bool>,
-    /// Its live Flip to Make pair, `"<clone>:<pairId>"` (IS API 3.1 `pair`); none for any other order, and from a
-    /// backend that predates it (1.1).
+    /// leg.
+    pub flip_pending: bool,
+    /// Its live Flip to Make pair, `"<clone>:<pairId>"` (IS API 3.1 `pair`); none for any other order.
     pub order_list_id: Option<String>,
 }
 
@@ -125,7 +177,7 @@ impl Order {
     /// An order.
     pub fn read(v: &Value) -> Result<Self, WireError> {
         Ok(Self {
-            order_id: amount_or_null(v, "orderId")?,
+            order_id: or_null(wire::field(v, "orderId")?, |_| wire::word(v, "orderId"))?,
             market_id: MarketId(small(v, "marketId")?),
             version: VersionNo(small(v, "version")?),
             kind: OrderKind::read(v)?,
@@ -140,17 +192,18 @@ impl Order {
             status: OrderStatus::read(v)?,
             claimable: wire::amount(v, "claimable")?,
             time: wire::number(v, "time")?,
-            update_time: wire::number(v, "updateTime")?,
+            closed_time: wire::number_or_null(v, "closedTime")?,
             tx: wire::hash(v, "tx")?,
-            maker: later_field(v, "maker", wire::address)?,
-            flip_pending: later_field(v, "flipPending", wire::flag)?,
-            order_list_id: later_field(v, "orderListId", owned)?,
+            maker: wire::address(v, "maker")?,
+            flip_pending: wire::flag(v, "flipPending")?,
+            order_list_id: wire::text_or_null(v, "orderListId")?,
         })
     }
 }
 
 /// A page of a wallet's orders (BACKEND_API 4.3, `openOrders` and `allOrders`).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Orders {
     /// The block the indexing service was read at.
     pub as_of_block: u64,
@@ -186,18 +239,26 @@ pub struct OrderPage {
     pub limit: Option<u32>,
 }
 
-/// The order `GET order` looks for (BACKEND_API 4.3).
+/// The order `GET order` looks for (BACKEND_API 4.3), by one name of the three and nothing of another.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OrderLookup {
     /// A pool order by its id.
-    Pool {
-        /// `orderId`, `pos | tag << 206` (OLO_INDEXING 1.4).
+    Id {
+        /// `orderId`, `pos | tag << 206` (1.2; OLO_INDEXING 1.4), which holds its version but not its market. The
+        /// backend refuses one whose tag is none of the market's versions', another market's order's (`400 -1100`,
+        /// `details.param` `orderId`).
         order_id: U256,
+    },
+    /// A pool order by its version and its position.
+    Pool {
+        /// `version`: the market's version the order is in.
+        version: VersionNo,
+        /// `pos`.
+        pos: Pos,
     },
     /// A batch sub-order by its version, its maker, its slot and its index. A sub-order is its maker's in its version
     /// (OLO_INDEXING 5.3), so the wallet and its Broker clones, or two versions of a market, can each hold one at the
-    /// same slot and index: the lookup names which, and the backend refuses one that leaves more than one order to
-    /// match (`400 -1100`, BACKEND_API 4.3).
+    /// same slot and index: the lookup names all four.
     Batch {
         /// `version`: the market's version the sub-order is in.
         version: VersionNo,
@@ -211,33 +272,9 @@ pub enum OrderLookup {
     },
 }
 
-/// Where the filled order of a [`MakerFill`] is (BACKEND_API 4.3 `order`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FilledOrder {
-    /// Pool or batch.
-    pub kind: OrderKind,
-    /// A pool order's position.
-    pub pos: Option<Pos>,
-    /// A sub-order's slot.
-    pub slot: Option<Slot>,
-    /// A sub-order's index.
-    pub index: Option<u8>,
-}
-
-impl FilledOrder {
-    /// `{ kind, pos, slot, index }`.
-    pub fn read(v: &Value) -> Result<Self, WireError> {
-        Ok(Self {
-            kind: OrderKind::read(v)?,
-            pos: small_or_null(v, "pos")?.map(Pos),
-            slot: small_or_null(v, "slot")?.map(Slot),
-            index: small_or_null(v, "index")?,
-        })
-    }
-}
-
 /// A fill of one of the wallet's orders (BACKEND_API 4.3, `myTrades` with `isMaker` true).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct MakerFill {
     /// `<block>.<logIndex>.<subIndex>`.
     pub id: String,
@@ -259,15 +296,16 @@ pub struct MakerFill {
     pub time: u64,
     /// Its transaction.
     pub tx: B256,
-    /// The order filled.
-    pub order: FilledOrder,
-    /// The market's version the fill took (IS API 6.3); none from a backend that predates it (1.1).
-    pub version: Option<VersionNo>,
+    /// The name of the order filled.
+    pub order: OrderName,
+    /// The market's version the fill took (IS API 6.3).
+    pub version: VersionNo,
 }
 
 /// A take of the wallet's own (BACKEND_API 4.3, `myTrades` with `isMaker` false): a market order, or one of a swap's
 /// takes.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct OwnTake {
     /// `<block>.<logIndex>`.
     pub id: String,
@@ -295,12 +333,13 @@ pub struct OwnTake {
     pub time: u64,
     /// Its transaction.
     pub tx: B256,
-    /// The market's version the take filled (IS API 6.3); none from a backend that predates it (1.1).
-    pub version: Option<VersionNo>,
+    /// The market's version the take filled (IS API 6.3).
+    pub version: VersionNo,
 }
 
 /// A row of `myTrades` (BACKEND_API 4.3).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum MyTrade {
     /// A fill of the wallet's order.
     Fill(MakerFill),
@@ -322,8 +361,8 @@ impl MakerFill {
             rebate: wire::amount(v, "rebate")?,
             time: wire::number(v, "time")?,
             tx: wire::hash(v, "tx")?,
-            order: FilledOrder::read(wire::field(v, "order")?)?,
-            version: later_field(v, "version", small)?.map(VersionNo),
+            order: OrderName::read(wire::field(v, "order")?)?,
+            version: VersionNo(small(v, "version")?),
         })
     }
 }
@@ -346,7 +385,7 @@ impl OwnTake {
             fee: wire::amount(v, "fee")?,
             time: wire::number(v, "time")?,
             tx: wire::hash(v, "tx")?,
-            version: later_field(v, "version", small)?.map(VersionNo),
+            version: VersionNo(small(v, "version")?),
         })
     }
 }
@@ -364,6 +403,7 @@ impl MyTrade {
 
 /// A page of a wallet's trades (BACKEND_API 4.3, `myTrades`), newest first.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct MyTrades {
     /// The block the indexing service was read at.
     pub as_of_block: u64,

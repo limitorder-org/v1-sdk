@@ -56,7 +56,8 @@ fn of_op(op: &MarketOp, maker: Address) -> Option<(Tag, Probe)> {
 }
 
 /// The tag a decoded main names and its probe; `maker` is who acts on the book (the user, or the user's clone). None
-/// for an entry that names no tag (a place) or a form the checks refuse anyway.
+/// for an entry that names no tag (a place), a route, which is signed at the current version's tag alone (check 5), or
+/// a form the checks refuse anyway.
 pub fn tag_claim(call: &Call, maker: Address) -> Option<(Tag, Probe)> {
     match call {
         Call::Book(crate::protocol::calls::BookCall::Op(op))

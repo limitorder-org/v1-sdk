@@ -18,6 +18,7 @@ use alloy_primitives::{Address, U256, address, hex};
 use fresh_node::{answering, rpc, set_code, start};
 use olobook_conformance::meta;
 use olobook_core::engine::build::BuildContext;
+use olobook_core::engine::gas::GasPrices;
 use olobook_core::protocol::ids::{MarketId, TokenId};
 use olobook_core::protocol::intent::{Action, ApprovalMode, ConfirmedBounds, Funding, Intent};
 use olobook_core::protocol::verify::{TxKind, UnsignedTx};
@@ -85,9 +86,9 @@ async fn a_thick_clients_configuration_is_the_followed_deployments() {
 
 /// Spec: TRANSACTIONS 4 ("Reset first": tokens that refuse to change a non-zero allowance, as USDT on Ethereum does,
 /// get `approve(spender, 0)` right before their approval; "Below the need"), 2 (a deposit pulls its amount from the
-/// wallet for the book): a deposit of a token that refuses, its allowance above 0 and below the amount, is `[approve_reset,
-/// approve, main]`, and the token is kept: once it takes approves, the same client still resets it, and a client that
-/// has not found it does not
+/// wallet for the book): a deposit of a token that refuses, its allowance above 0 and below the amount, is
+/// `[approve_reset, approve, main]`, and the token is kept: once it takes approves, the same client still resets it,
+/// and a client that has not found it does not
 #[tokio::test]
 async fn a_thick_deposit_resets_a_refusing_token_first_and_keeps_it() {
     let Some(node) = start(31_337) else { return };
@@ -107,7 +108,9 @@ async fn a_thick_deposit_resets_a_refusing_token_first_and_keeps_it() {
         release: None,
         approval: ApprovalMode::Exact,
         native_in: false,
-        unwrap_out: false,
+        native_out: false,
+        recipient: None,
+        max_flips: None,
     };
     let ctx = BuildContext {
         book: meta.book,
@@ -115,6 +118,7 @@ async fn a_thick_deposit_resets_a_refusing_token_first_and_keeps_it() {
         weth: None,
         fee_on_transfer: BTreeSet::new(),
         seed: 1,
+        gas: GasPrices::default(),
     };
     let built = build_thick(&source, &intent, &ConfirmedBounds::default(), &ctx).unwrap();
     let kinds = |txs: Vec<UnsignedTx>| txs.iter().map(|t| t.kind).collect::<Vec<_>>();

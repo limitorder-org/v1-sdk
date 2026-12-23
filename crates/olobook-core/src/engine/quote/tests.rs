@@ -1,11 +1,22 @@
 //! Takes built on OLO_INDEXING 6's worked market (6/6 decimals, 50 ppm, an ask and a bid of 5e12, q 4, at P 2.34567 and
 //! 2.34467), held to OLO_ROUTER's recipes ("checked to the wei by `test_recipes`") and OLO_INDEXING 6's table.
 
+mod app;
+mod backups;
+mod better;
+mod bounds;
+mod dust;
+mod flips;
+mod picks;
+mod speed;
+mod subsets;
+
 use alloy_primitives::U256;
 
 use super::*;
 use crate::derived::fixtures::{clone, owner, with_clone};
 use crate::engine::fixtures::*;
+use crate::protocol::params::mode;
 use crate::state::test_support::logs::*;
 
 fn u(v: u64) -> U256 {
@@ -124,26 +135,39 @@ fn own_orders_and_orders_past_the_limit_are_left_out() {
     assert_eq!(quote(&view, &req), Err(EngineError::NothingExecutable));
 }
 
-/// Spec: BACKEND_API 3.4 (the quote walks each version with live orders on the side it takes and keeps the one whose
-/// walk fills most of the request's amount, the higher version on a tie); OLO_INDEXING 6 (a take fills one version)
-#[test]
-fn the_version_that_fills_most_the_higher_on_a_tie() {
-    let mut chain = worked();
-    // Version 2 at 100 ppm, with an ask of 2,000,000 at the same tick.
-    let v2 = crate::derived::fixtures::market_config(1, 1, 2, 100);
-    let v2 = crate::state::test_support::logs::Config { version: 2, ..v2 };
+/// `chain` with version 2 of market 1, its fee `fee_ppm` and its makers' share `maker_bps`, and Bob's ask of `amount`
+/// at the worked ask's tick in it.
+fn with_version_2(chain: &mut Chain, fee_ppm: u32, maker_bps: u32, amount: u64) {
+    let v2 = Config {
+        version: 2,
+        maker_bps,
+        ..crate::derived::fixtures::market_config(1, 1, 2, fee_ppm)
+    };
     chain.ok(&[vec![market_config_set(1, 2, v2.word())]]);
-    chain.ok(&[vec![placed(
-        bob(),
-        maker_word(ASK, false, u(2_000_000), 1, 2),
-    )]]);
-    let view = Overlay::new(&chain.state);
-    // 1,500,000 base: version 1 fills it (B'), version 2 too: a tie on what they fill, the higher version.
-    let q = quote(&view, &request(Fixed::BaseOut(u(1_500_000)))).unwrap();
-    assert_eq!(q.version, VersionNo(2));
+    let ask = maker_word(ASK, false, u(amount), 1, 2);
+    chain.ok(&[vec![placed(bob(), ask)]]);
+}
+
+/// Spec: BACKEND_API 3.4 ("One version": the take that fills more of the request's amount, dust aside, unless it gives
+/// no more than the other; then the one that gives more for what it pays, then the higher version); OLO_INDEXING 6 (a
+/// take fills one version, at its own fee)
+#[test]
+fn the_version_that_fills_most_then_gives_most_then_the_higher() {
+    let version_of = |chain: &Chain, amount: u64| {
+        let view = Overlay::new(&chain.state);
+        quote(&view, &request(Fixed::BaseOut(u(amount)))).map(|q| q.version)
+    };
+    // Version 2 at twice version 1's 50 ppm, an ask of 2,000,000 at the same tick: both fill 1,500,000, and version 1
+    // for less.
+    let mut dearer = worked();
+    with_version_2(&mut dearer, 100, 5_000, 2_000_000);
+    assert_eq!(version_of(&dearer, 1_500_000), Ok(VersionNo(1)));
+    // At the same fee and another share of it to its makers, the two pay alike: the higher version.
+    let mut alike = worked();
+    with_version_2(&mut alike, 50, 6_000, 2_000_000);
+    assert_eq!(version_of(&alike, 1_500_000), Ok(VersionNo(2)));
     // 3,000,000 base: only version 1's ask holds it.
-    let q = quote(&view, &request(Fixed::BaseOut(u(3_000_000)))).unwrap();
-    assert_eq!(q.version, VersionNo(1));
+    assert_eq!(version_of(&alike, 3_000_000), Ok(VersionNo(1)));
 }
 
 /// Spec: OLO_INDEXING 6 ("Backups: list more orders than needed after the ones the quote fills, in case the front
@@ -224,4 +248,24 @@ fn hex_list(entries: &[(u32, u32)]) -> Vec<u8> {
     .unwrap()
     .encode()
     .unwrap()
+}
+
+/// Spec: BACKEND_API 3.3 (`maxFlips`, 0 to 64), 1.5 (one above it is refused by its name): never cut to 64 in silence,
+/// whichever way the take is asked for
+#[test]
+fn a_quote_that_allows_more_flips_than_a_take_carries_is_refused() {
+    let chain = worked();
+    let view = Overlay::new(&chain.state);
+    let of = |max_flips| TakeRequest {
+        max_flips,
+        ..request(Fixed::BaseIn(u(1_111_000)))
+    };
+    let one = VersionNo(1);
+    for asked in [quote(&view, &of(64)), quote_version(&view, &of(64), one)] {
+        assert!(asked.is_ok());
+    }
+    let refused = Err(EngineError::TooManyFlips(65));
+    assert_eq!(quote(&view, &of(65)), refused);
+    assert_eq!(quote_version(&view, &of(65), one), refused);
+    assert_eq!(quote_by_price(&view, &of(65), one), refused);
 }

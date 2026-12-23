@@ -1,5 +1,6 @@
 //! The SDK's errors (CONTRIBUTING.md R16, R17): each names what failed and with what, so a caller can tell a refusal
-//! (TRANSACTIONS 5) from a fault of a source (IS API 1.4, 1.5; BACKEND_API 1.5), the node or the signer.
+//! (TRANSACTIONS 5) from a fault of a source (IS API 1.4, 1.5; BACKEND_API 1.5), the node or the signer. New errors may
+//! come in a minor version: a caller's match keeps an arm for others.
 
 use alloy_primitives::Address;
 use olobook_core::protocol::verify::Refusal;
@@ -10,6 +11,7 @@ use crate::wire::WireError;
 
 /// What following an indexing service can fail with.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum IndexerError {
     /// The transport: a connection, a timeout, a frame.
     #[error("transport: {0}")]
@@ -73,6 +75,16 @@ pub enum IndexerError {
     /// A token's metadata the state refuses.
     #[error("token metadata: {0}")]
     Amend(#[from] AmendError),
+    /// A token of a block's message whose address is not the one the state holds for its id (IS API 4.3).
+    #[error("token {token_id} is {held:#x} in the state, not {address:#x}")]
+    TokenAddress {
+        /// The token's registry id.
+        token_id: u32,
+        /// The message's address for it.
+        address: Address,
+        /// The state's.
+        held: Address,
+    },
     /// The state's hash after a block is not the service's (STATE.md 9.1).
     #[error("block {block}: the state's hash is not the service's")]
     HashMismatch {
@@ -89,6 +101,7 @@ pub enum IndexerError {
 
 /// What did not answer in time: of an indexing service any of these, of a backend or a node a connect or a request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum TimedOut {
     /// An HTTP connect.
     Connect,
@@ -102,6 +115,7 @@ pub enum TimedOut {
 
 /// What a backend call can fail with.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum BackendError {
     /// The transport.
     #[error("transport: {0}")]
@@ -115,8 +129,8 @@ pub enum BackendError {
         code: i64,
         /// Its message.
         message: String,
-        /// Its `details`, the object its row of 1.5 names fields in (`param`, `constraint`, `syncedBlock`, `reason`);
-        /// none where the body's is null.
+        /// Its `details`, the object its row of 1.5 names fields in (`param`, `missing`, `constraint`, `syncedBlock`,
+        /// `reason`); none where the body's is null.
         details: Option<serde_json::Value>,
     },
     /// An answer that is not a success and carries no API error (BACKEND_API 1.5): a proxy's or a firewall's page,
@@ -144,8 +158,36 @@ pub enum BackendError {
     },
 }
 
+/// The code of a malformed or incomplete request (BACKEND_API 1.5).
+const BAD_REQUEST: i64 = -1100;
+
+impl BackendError {
+    /// The bounds a build lacks that its request requires, every one, in TRANSACTIONS 1's order, or a ladder's `mask`
+    /// (BACKEND_API 1.5, 3.6, "A bound left out": `-1100` with `details.missing`); none for any other error, one whose
+    /// `missing` names nothing included.
+    pub fn missing(&self) -> Option<Vec<String>> {
+        let Self::Api {
+            code: BAD_REQUEST,
+            details: Some(details),
+            ..
+        } = self
+        else {
+            return None;
+        };
+        let names = details.get("missing")?.as_array()?;
+        if names.is_empty() {
+            return None;
+        }
+        names
+            .iter()
+            .map(|name| name.as_str().map(str::to_owned))
+            .collect()
+    }
+}
+
 /// What talking to a node can fail with.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum RpcError {
     /// The transport.
     #[error("transport: {0}")]
@@ -175,6 +217,7 @@ pub enum RpcError {
 
 /// What signing can fail with (TRANSACTIONS 5, "Release": only a definite refusal returns a confirmation).
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum SignError {
     /// The user refused the request (EIP-1193 4001).
     #[error("rejected by the user")]
@@ -201,16 +244,17 @@ impl SignError {
 impl From<olobook_core::engine::build::BuildError> for SdkError {
     fn from(error: olobook_core::engine::build::BuildError) -> Self {
         match error {
-            olobook_core::engine::build::BuildError::Preview { missing } => Self::Preview {
-                missing: missing.into_iter().map(String::from).collect(),
-            },
+            olobook_core::engine::build::BuildError::MissingBounds { missing } => {
+                Self::MissingBounds {
+                    missing: missing.into_iter().map(String::from).collect(),
+                }
+            }
             other => Self::Build(other),
         }
     }
 }
 
-/// What sending a transaction through the SDK can fail with. New errors may come in a minor version: a caller's match
-/// keeps an arm for others.
+/// What sending a transaction through the SDK can fail with.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum SdkError {
@@ -250,18 +294,19 @@ pub enum SdkError {
     /// The engine.
     #[error(transparent)]
     Engine(#[from] olobook_core::engine::EngineError),
-    /// The build rules, but for a preview.
+    /// The build rules, but for a bound left out.
     #[error(transparent)]
     Build(olobook_core::engine::build::BuildError),
-    /// A build without a bound its request requires, so without transactions (TRANSACTIONS 1; BACKEND_API 3.6,
-    /// `missing`): every bound it lacks, in TRANSACTIONS 1's order, or a ladder's `mask`. Built again with them
-    /// confirmed, it is a build. A thick build's and a thin one's alike.
-    #[error("a preview: {missing:?} not confirmed")]
-    Preview {
-        /// The bounds missing.
+    /// A build refused for want of a bound its request requires (TRANSACTIONS 1; BACKEND_API 3.6, "A bound left out"),
+    /// by a backend ([`BackendError::missing`]) or a thick build alike: every bound it lacks, by its name in the API
+    /// and in TRANSACTIONS 1's order, or a ladder's `mask`. A quote suggests a take's (BACKEND_API 3.4); the user
+    /// confirms them, and the build is asked again.
+    #[error("{missing:?} not confirmed")]
+    MissingBounds {
+        /// The bounds missing: `limitTick`, `maxIn`, `minOut`, a rounding bound, `version`, or `mask`.
         missing: Vec<String>,
     },
-    /// A build asked of a view at or above `min_block` from a view below it: the backend's `409 not_synced`
+    /// A quote or a build asked of a view at or above `min_block` from a view below it: the backend's `409 not_synced`
     /// (BACKEND_API 1.4, 1.5: `-1007`, `details.syncedBlock`), or a thick client's followed state. Build again once the
     /// view has reached it (`IndexerSource::wait_for_block` in thick mode).
     #[error("the view is at block {view}, below {min_block}")]

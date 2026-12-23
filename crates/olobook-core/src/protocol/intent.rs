@@ -199,14 +199,21 @@ pub struct Intent {
     pub funding: Funding,
     /// The user's Broker clone, when the user trades through one.
     pub via: Option<Address>,
-    /// Where a cancel's or claim's release goes.
+    /// Where a cancel's or claim's release goes. Without a clone any other request is refused with one; through a clone,
+    /// with one to the wallet (TRANSACTIONS 2, "Payouts").
     pub release: Option<Release>,
     /// The approval mode.
     pub approval: ApprovalMode,
-    /// A router swap pays native ETH (its input is WETH).
+    /// `nativeIn`: a router take pays native ETH (its input is WETH). Any other request is refused with it.
     pub native_in: bool,
-    /// A router swap delivers native ETH (UNWRAP_OUT).
-    pub unwrap_out: bool,
+    /// `nativeOut`: a router take delivers native ETH (its output is WETH, UNWRAP_OUT). Any other request is refused
+    /// with it.
+    pub native_out: bool,
+    /// Who receives a router take's output (TRANSACTIONS 1, `recipient`): the user when none is named.
+    pub recipient: Option<Address>,
+    /// The most flips a router take may carry (TRANSACTIONS 1, `maxFlips`): any number when none is named. A build is
+    /// refused above `engine::quote::MAX_FLIPS`; the checks before signing hold the call to the number alone.
+    pub max_flips: Option<u8>,
 }
 
 /// The absolute bounds the user confirmed (TRANSACTIONS 1; BACKEND_API 3.5).
@@ -214,7 +221,8 @@ pub struct Intent {
 pub struct ConfirmedBounds {
     /// The worst tick: every list entry's tick within it, a rest at it.
     pub limit_tick: Option<Tick>,
-    /// The version a take fills.
+    /// The version a take fills: every take's, and a LIMIT GTC's, read when it crosses. A request that never takes, a
+    /// LIMIT_MAKER too, is refused with one (TRANSACTIONS 1).
     pub version: Option<VersionNo>,
     /// The most of the input token spent.
     pub max_in: Option<U256>,
@@ -299,7 +307,7 @@ impl Fixed {
 /// The entry family a legal request is built as (BACKEND_API 3.1, the table's "Entry" column).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Row {
-    /// Router `swap`: a take, `funding = wallet`, no clone.
+    /// Router `swap`, or `swapRoute` of one hop when the take carries flips: a take, `funding = wallet`, no clone.
     RouterSwap {
         /// What the take fixes.
         exact: Exact,

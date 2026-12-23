@@ -52,17 +52,22 @@ pub fn is_maker_tick(t: Tick, spacing: u32) -> bool {
 
 /// Whether `stored` base wei at `t` are worth at least `min_quote` quote wei, `stored × P(t) ≥ minQuote`, checked
 /// without a division as the book checks it (OLO_INDEXING 1.2, "minQuote"): `stored × m × 10^(d − 43) ≥ minQuote`
-/// when `d ≥ 43`, else `stored × m ≥ minQuote × 10^(43 − d)`. A stored amount of 0 never is.
+/// when `d ≥ 43`, else `stored × m ≥ minQuote × 10^(43 − d)`. A stored amount of 0 never is. In 512 bits, so exact for
+/// any two 256-bit amounts (ALGORITHMS.md 1.1, 7.3 condition 4).
 pub fn meets_min_quote(stored: U256, t: Tick, min_quote: U256) -> Result<bool, ArithmeticError> {
     if stored.is_zero() {
         return Ok(false);
     }
     let p = price(t);
-    let value = mul(stored, U256::from(p.mantissa))?;
+    let value = mul_wide(widen(stored), U512::from(p.mantissa))?;
+    let min_quote = widen(min_quote);
     match p.decade.checked_sub(UNIT_DECADE) {
-        Some(up) => Ok(mul(value, pow10(up)?)? >= min_quote),
+        Some(up) => Ok(mul_wide(value, pow10_wide(up)?)? >= min_quote),
         // This arm is `decade < 43`: the subtraction is exact.
-        None => Ok(value >= mul(min_quote, pow10(UNIT_DECADE.saturating_sub(p.decade))?)?),
+        None => {
+            let scale = pow10_wide(UNIT_DECADE.saturating_sub(p.decade))?;
+            Ok(value >= mul_wide(min_quote, scale)?)
+        }
     }
 }
 

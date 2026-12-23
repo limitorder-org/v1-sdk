@@ -83,7 +83,7 @@ mod runs {
     use mock_backend::{Backend, CHAIN};
     use olobook_core::protocol::ids::MarketId;
     use olobook_sdk::backend::BackendSource;
-    use olobook_sdk::backend::types::Interval;
+    use olobook_sdk::backend::types::{BrokerPage, Interval};
     use olobook_sdk::indexer::IndexerClient;
     use support::mock_indexer::{Fault, Mock, serve};
 
@@ -198,6 +198,26 @@ mod runs {
                 "rebates"
             ]
         );
+    }
+
+    /// Spec: BACKEND_API 5.3 (`brokers`: a page's `next` is the `after` of the next one, null when no clone follows)
+    #[tokio::test]
+    async fn thin_account_reads_every_page_of_the_clones() {
+        let (backend, client, _) = backend().await;
+        let who = Address::repeat_byte(0xc);
+        let one = BrokerPage {
+            limit: Some(1),
+            ..BrokerPage::default()
+        };
+        let clones = tokio::time::timeout(
+            Duration::from_secs(10),
+            thin_account::clones(&client, who, one),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(clones.len(), 2);
+        assert_eq!(asked(&backend), ["brokers", "brokers"]);
     }
 
     /// Spec: BACKEND_API 6 (SUBSCRIBE, its reply, a stream's messages; "Closes": `@depth` reads `GET depth` and applies

@@ -103,7 +103,7 @@ impl DeploymentState {
             finalized_hash: hash,
             ..own
         };
-        let tail = chained(&cursor, journal)?;
+        let tail = chained(&self.tables, &cursor, journal)?;
         // Every check passed: the writes below cannot fail. Balances and read blocks are in no hash (STATE.md 9.1).
         for (key, entry) in accounts {
             self.put::<Accounts>(key, Some(entry));

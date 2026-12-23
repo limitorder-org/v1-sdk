@@ -1,15 +1,15 @@
 //! Thin mode, an address's account (BACKEND_API 4.3-4.5, 5.1, 5.3, 5.4): `account`, its balances per token (the
 //! wallet's, the book's, what it can claim and what its orders lock) and each account's part, the wallet's and each
 //! Broker clone's; `openOrders`, each order's remaining amount, the account holding it and its Flip to Make pair;
-//! `brokers`, its Broker clones; `openOrderList`, its live Flip to Make pairs; `history`, its latest history; and
-//! `rebates`, its maker rebates in one market.
+//! `brokers`, its Broker clones, page after page; `openOrderList`, its live Flip to Make pairs; `history`, its latest
+//! history; and `rebates`, its maker rebates in one market.
 //!
 //! ```text
 //! OLO_ADDRESS=0x… cargo run -p olobook-sdk --example thin_account
 //! ```
 //!
 //! Environment: `OLO_ADDRESS` (required: any address), `OLO_API` (default `https://api.limitorder.org`), `OLO_CHAIN`
-//! (1, 4663 or 8453; default 1), `OLO_MARKET` (the market of the rebates; default 1).
+//! (1, 56, 4663 or 8453; default 1), `OLO_MARKET` (the market of the rebates; default 1).
 
 #![expect(clippy::print_stdout, reason = "an example prints what it reads")]
 
@@ -21,7 +21,7 @@ use endpoints::Error;
 use olobook_core::protocol::ids::MarketId;
 use olobook_sdk::backend::BackendSource;
 use olobook_sdk::backend::types::{
-    Anchored, HistoryEvent, HistoryQuery, MarketScope, Order, OrderPage,
+    Anchored, Broker, BrokerPage, HistoryEvent, HistoryQuery, MarketScope, Order, OrderPage,
 };
 
 #[tokio::main]
@@ -51,18 +51,17 @@ fn shown(amount: Option<U256>) -> String {
 /// Flip to Make pair when it is a leg of one.
 fn order_line(o: &Order) -> String {
     let rests = o.orig_qty.and_then(|q| q.checked_sub(o.executed_qty));
-    let maker = o.maker.map_or_else(|| "-".to_owned(), |a| a.to_string());
     let pair = o
         .order_list_id
         .as_ref()
         .map_or_else(String::new, |p| format!(", leg of Flip to Make pair {p}"));
-    let pending = if o.flip_pending == Some(true) {
+    let pending = if o.flip_pending {
         ", a flip would claim its fill now"
     } else {
         ""
     };
     format!(
-        "market {} {:?} {} of {} base wei resting at {} (tick {}), {} filled, {:?}, held by {maker}{pair}{pending}",
+        "market {} {:?} {} of {} base wei resting at {} (tick {}), {} filled, {:?}, held by {}{pair}{pending}",
         o.market_id,
         o.side,
         shown(rests),
@@ -70,7 +69,8 @@ fn order_line(o: &Order) -> String {
         o.price.as_deref().unwrap_or("-"),
         o.tick,
         o.executed_qty,
-        o.status
+        o.status,
+        o.maker
     )
 }
 
@@ -99,18 +99,24 @@ fn event_line(event: &HistoryEvent) -> String {
         ),
         HistoryEvent::BatchSettle(settle) => format!(
             "batch settle of slot {}, {} orders",
-            settle.slot.0, settle.orders
+            settle
+                .order
+                .slot
+                .map_or_else(|| "-".to_owned(), |s| s.0.to_string()),
+            settle.orders
         ),
-        HistoryEvent::Pair { change, pair } => {
+        HistoryEvent::Pair { change, pair, .. } => {
             format!("Flip to Make pair {} {change:?}", pair.order_list_id)
         }
         HistoryEvent::Other(kind) => format!("{kind} (a kind this version does not know)"),
+        // A kind a later version of the SDK reads.
+        _ => "another kind".to_owned(),
     }
 }
 
 /// Shows the address's balances, each with each account's part.
 async fn balances(api: &BackendSource, address: Address) -> Result<(), Error> {
-    let account = api.account(address, None).await?;
+    let account = api.account(address, &[], None).await?;
     println!("{address} at block {}", account.view.block);
     for b in &account.value.balances {
         println!(
@@ -118,10 +124,10 @@ async fn balances(api: &BackendSource, address: Address) -> Result<(), Error> {
             b.symbol.as_deref().unwrap_or("-"),
             shown(b.wallet.map(|w: Anchored| w.amount)),
             shown(b.book),
-            shown(b.claimable),
-            shown(b.locked)
+            b.claimable,
+            b.locked
         );
-        for part in b.accounts.iter().flatten() {
+        for part in &b.accounts {
             println!(
                 "    {} book {:>26}  claimable {:>22}",
                 part.address,
@@ -131,6 +137,24 @@ async fn balances(api: &BackendSource, address: Address) -> Result<(), Error> {
         }
     }
     Ok(())
+}
+
+/// The address's Broker clones from `page` on: the page after the one read is the one `after` its `next`, until a page
+/// has none.
+pub(crate) async fn clones(
+    api: &BackendSource,
+    address: Address,
+    mut page: BrokerPage,
+) -> Result<Vec<Broker>, Error> {
+    let mut clones = Vec::new();
+    loop {
+        let read = api.brokers(address, page, None).await?.value;
+        clones.extend(read.brokers);
+        if read.next.is_none() {
+            return Ok(clones);
+        }
+        page.after = read.next;
+    }
 }
 
 /// Shows the address's open orders (the first 100) and its Broker clones.
@@ -144,13 +168,9 @@ async fn orders_and_clones(api: &BackendSource, address: Address) -> Result<(), 
     for o in &open.orders {
         println!("  {}", order_line(o));
     }
-    let brokers = api.brokers(address, None).await?.value;
-    println!(
-        "{} Broker clones as of block {}",
-        brokers.brokers.len(),
-        brokers.as_of_block
-    );
-    for b in &brokers.brokers {
+    let clones = clones(api, address, BrokerPage::default()).await?;
+    println!("{} Broker clones", clones.len());
+    for b in &clones {
         println!(
             "  {} {}, {} delegates, flip strategy {}",
             b.clone,

@@ -216,3 +216,20 @@ proptest::proptest! {
         proptest::prop_assert!(fee_down(amount, Tick(tick), 1_000_000).unwrap() == down);
     }
 }
+
+/// Spec: OI 1.2 ("minQuote": `stored × P(t) ≥ minQuote`), ALGORITHMS 1.1 (exact, whatever the products' size): at tick
+/// 3,600,000 (P = 10^−34) 2^256 − 1 are worth floor((2^256 − 1) / 10^34) and no more; at 66,599,999 (P = 999,999 × 10^30)
+/// 2^136 are worth exactly 2^136 × 999,999 × 10^30, and 2^200 more than any 256-bit minQuote
+#[test]
+fn a_worth_past_256_bits_is_exact() {
+    let ten = |exp: u32| U256::from(10u8).pow(U256::from(exp));
+    let (one, floor, top) = (U256::from(1u8), Tick(3_600_000), Tick(66_599_999));
+    let low = U256::MAX / ten(34);
+    assert_eq!(meets_min_quote(U256::MAX, floor, low), Ok(true));
+    assert_eq!(meets_min_quote(U256::MAX, floor, low + one), Ok(false));
+    assert_eq!(meets_min_quote(one, floor, U256::MAX), Ok(false));
+    let high = (one << 136) * U256::from(999_999u32) * ten(30);
+    assert_eq!(meets_min_quote(one << 136, top, high), Ok(true));
+    assert_eq!(meets_min_quote(one << 136, top, high + one), Ok(false));
+    assert_eq!(meets_min_quote(one << 200, top, U256::MAX), Ok(true));
+}

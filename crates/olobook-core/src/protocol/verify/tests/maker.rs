@@ -427,7 +427,9 @@ fn a_sub_orders_cancel_and_claim_name_its_slot() {
             &none,
             &[sub_order_call(BatchKind::Claim, 7, 0, None)]
         ),
-        Err(Refusal::Illegal(Illegal { parameter: "index" }))
+        Err(Refusal::Illegal(Illegal {
+            parameter: "order.kind"
+        }))
     );
     // A slot is a claim's alone.
     let cancel_slot = intent(Action::Cancel { order: slot }, Funding::Wallet);
@@ -437,13 +439,16 @@ fn a_sub_orders_cancel_and_claim_name_its_slot() {
             &none,
             &[sub_order_call(BatchKind::Cancel, 7, 0b1111, None)]
         ),
-        Err(Refusal::Illegal(Illegal { parameter: "kind" }))
+        Err(Refusal::Illegal(Illegal {
+            parameter: "order.kind"
+        }))
     );
 }
 
 /// Spec: TRANSACTIONS 5 (check 5: an amend of a sub-order is a modify of its index in its slot, its side the order's as
 /// read on chain, the side bit of `batchOf`; check 6: the whole new escrow ≤ maxIn; the side unread: no signature);
-/// OLO_INDEXING 1.2 (a bid's escrow quoteUp(2,000,000, P 2.34467) = 4,689,340)
+/// BACKEND_API 1.5 (a slot for an amend: `order.kind`); OLO_INDEXING 1.2 (a bid's escrow quoteUp(2,000,000, P 2.34467)
+/// = 4,689,340)
 #[test]
 fn a_sub_orders_amend() {
     let amend = amend_intent(SUB);
@@ -474,5 +479,15 @@ fn a_sub_orders_amend() {
     assert_eq!(
         verify_response(&amend, &bounds, &sided, &main(7, false)),
         param("batch orders")
+    );
+    let slot = amend_intent(OrderRef::Slot {
+        version: VersionNo(1),
+        slot: Slot(7),
+    });
+    assert_eq!(
+        verify_response(&slot, &bounds, &sided, &main(7, true)),
+        Err(Refusal::Illegal(Illegal {
+            parameter: "order.kind"
+        }))
     );
 }

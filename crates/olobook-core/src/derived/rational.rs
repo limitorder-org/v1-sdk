@@ -38,6 +38,11 @@ fn pow10(exp: u32) -> BigUint {
     BigUint::from(10u8).pow(exp)
 }
 
+/// `10^decimals` as a rational: a whole token's wei.
+pub(crate) fn ten_to(decimals: u8) -> Rational {
+    Rational::integer(BigInt::from(pow10(u32::from(decimals))))
+}
+
 impl Rational {
     /// `num / den`; a zero denominator is an error.
     pub fn new(num: BigInt, den: BigUint) -> Result<Self, ArithmeticError> {

@@ -519,7 +519,7 @@ pub(crate) fn chain_at_its_head(name: &str, reconciled: bool) {
             senders: &block.senders,
         };
         for (key, flow) in state.apply_block(&input).unwrap().flows {
-            flows.entry(key).or_default().add(&flow).unwrap();
+            flows.entry(key).or_default().add(&flow);
         }
     }
     let node = start(name);

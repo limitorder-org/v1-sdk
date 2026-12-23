@@ -6,6 +6,7 @@ mod records;
 
 use alloy_primitives::U256;
 
+use crate::protocol::amount::held_next;
 use crate::protocol::batch_word::{BatchKind, MainWord, SettlementWord};
 use crate::protocol::events::BatchUpdated;
 use crate::state::apply::context::{EventOut, LogAt};
@@ -82,10 +83,7 @@ pub(crate) fn batch_updated(
             replaced.push((old.clone(), ended));
         }
     }
-    let update_count = before
-        .as_ref()
-        .map_or(Some(1), |slot| slot.update_count.checked_add(1))
-        .ok_or(at.state("a slot's updates past 2^32 − 1"))?;
+    let update_count = held_next(before.as_ref().map_or(0, |slot| slot.update_count));
     out.rows
         .batch_updates
         .push(update_row(at, event, owner, (word, set), (total, part)));

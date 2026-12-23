@@ -274,19 +274,9 @@ fn every_rest_vector() {
 #[test]
 fn every_quote_budget_vector() {
     for v in vectors("quoteBudget") {
-        let walk = Walk {
-            remaining: U256::MAX,
-            sum: U256::ZERO,
-            low: 0,
-            cap: U256::ZERO,
-            quote_mode: true,
-            buy: v["buy"] == "true",
-            amount: n(&v, "amount"),
-            max_left: U256::ZERO,
-            fee_ppm: u32::try_from(n(&v, "ppm")).unwrap(),
-            fok: false,
-            fills: Vec::new(),
-        };
+        let ppm = u32::try_from(n(&v, "ppm")).unwrap();
+        let buy = v["buy"] == "true";
+        let walk = Walk::new(buy, ppm, n(&v, "amount"), mode::QUOTE, U256::ZERO);
         assert_eq!(walk.budget().unwrap(), (n(&v, "n"), n(&v, "y")), "{v:?}");
         let decade = u32::try_from(n(&v, "decade")).unwrap();
         assert_eq!(walk.cap_at(decade).unwrap(), n(&v, "cap"), "{v:?}");

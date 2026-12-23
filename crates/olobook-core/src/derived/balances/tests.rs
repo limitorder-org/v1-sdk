@@ -6,10 +6,11 @@ use alloy_primitives::U256;
 
 use super::*;
 use crate::derived::fixtures::*;
-use crate::protocol::ids::{MarketId, Pos, Tick, TokenId, VersionNo};
+use crate::protocol::ids::{MarketId, Pos, Slot, Tick, TokenId, VersionNo};
 use crate::state::BalanceRead;
 use crate::state::test_support::logs::*;
 use crate::state::test_support::periphery_logs::*;
+use crate::state::test_support::set_opens_for_test;
 
 fn u(v: u64) -> U256 {
     U256::from(v)
@@ -503,4 +504,67 @@ fn an_owners_book_balance_includes_its_clones() {
     read(&mut chain, clone(), 2, 500);
     let quote = balance_in(&balances(&chain.state, owner()).unwrap(), 2);
     assert_eq!(quote.book, Some(u(1_500)));
+}
+
+/// The owner's figures in `token` once its own account and its clone's are read at these balances.
+fn owned(chain: &mut Chain, token: u32, balances_read: [U256; 2]) -> Balance {
+    let address = [base_token(), quote_token()][token as usize - 1];
+    let touched = [owner(), clone()].map(|who| deposit(who, address, 1));
+    chain.ok(&[touched.to_vec()]);
+    let read = |owner, balance| BalanceRead {
+        owner,
+        token_id: TokenId(token),
+        balance,
+    };
+    let [own, clones] = balances_read;
+    let reads = [read(owner(), own), read(clone(), clones)];
+    chain.state.set_balances(&reads).unwrap();
+    balance_in(&balances(&chain.state, owner()).unwrap(), token)
+}
+
+/// Spec: ALGORITHMS 7, 7.2 (each part is a sum held at 2^256 − 1: the book balance over the owner's account and its
+/// clone's; the internal balance, the book balance and the claimable; the locked opens), 7.1 (the claimable of an ask
+/// of 400,000 sold at P = 2, 800,120 quote as `an_owners_claimable_locked_and_internal_balance` works it out); one that
+/// fits is exact
+#[test]
+fn an_owners_sums_are_held() {
+    let one = u(1);
+    let mut chain = listed();
+    with_clone(&mut chain);
+    place(&mut chain, owner(), P2, false, 1_000_000, 2);
+    take(&mut chain, bob(), true, 2, 400_000, 800_000, 240);
+    let held = owned(&mut chain, 2, [U256::MAX, one]);
+    assert_eq!(
+        (held.book, held.internal),
+        (Some(U256::MAX), Some(U256::MAX))
+    );
+    let book = U256::MAX - u(800_120);
+    let exact = owned(&mut chain, 2, [book - one, one]);
+    assert_eq!((exact.book, exact.internal), (Some(book), Some(U256::MAX)));
+    let held = owned(&mut chain, 2, [book, one]);
+    assert_eq!(
+        (held.book, held.internal),
+        (Some(book + one), Some(U256::MAX))
+    );
+
+    let mut chain = listed();
+    let asks = [(0, P1, 0, 1, false), (1, P1, 0, 1, false)];
+    let bases = settlement_word(&[(0, 1), (1, 1)]);
+    let post = batch_updated(
+        alice(),
+        batch_packed(0, 0b0011, 3, 1, 1),
+        main_word(&asks),
+        bases,
+    );
+    chain.ok(&[vec![post]]);
+    let slot = (MarketId(1), VersionNo(1), alice(), Slot(3));
+    for (opens, locked) in [
+        ([U256::MAX, u(5)], U256::MAX),
+        ([U256::MAX - u(5), u(4)], U256::MAX - one),
+    ] {
+        let [a, b] = opens.map(Some);
+        set_opens_for_test(&mut chain.state, slot, [a, b, None, None]);
+        let all = balances(&chain.state, alice()).unwrap();
+        assert_eq!(balance_in(&all, 1).locked, locked);
+    }
 }

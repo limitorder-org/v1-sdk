@@ -84,7 +84,7 @@ pub struct TakeRow {
 }
 
 /// The order a fill or an order event names (SCHEMA.md 4.2, 4.3: `pos`, or `slot` and `idx`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum RowOrder {
     /// A pool position.
     Pool {

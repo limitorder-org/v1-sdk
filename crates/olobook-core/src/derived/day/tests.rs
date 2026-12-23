@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 use super::*;
 use crate::derived::fixtures::*;
 use crate::derived::usd::{UsdSettings, usd_prices};
-use crate::protocol::ids::MarketId;
+use crate::protocol::ids::{MarketId, Ordinal, Tick, VersionNo};
 use crate::state::test_support::logs::*;
 
 fn r(num: i64, den: u64) -> Rational {
@@ -153,4 +153,48 @@ fn a_window_holding_only_a_take_a_day_old_has_no_change() {
     chain.ok(&[]);
     let day = day(&chain.state, &[MarketId(1)], &Default::default()).unwrap();
     assert_eq!((day.trades, day.change), (0, None));
+}
+
+/// The numbers of markets 1 and 2 together with these takes in the window, each `(market, quote, fee)`.
+fn day_of(takes: &[(u32, U256, U256)]) -> (u64, U256, U256) {
+    let mut chain = listed();
+    let second = market_config(2, 1, 2, 1_000).word();
+    chain.ok(&[vec![market_listed(2, base_token(), quote_token(), second)]]);
+    let (block, time) = chain.next();
+    chain.state.begin_block(block);
+    for (market, quote, fee) in takes {
+        let take = WindowTake {
+            ordinal: Ordinal {
+                block,
+                log_index: 0,
+                sub_index: 0,
+            },
+            time,
+            version: VersionNo(1),
+            is_buy: true,
+            base: U256::from(1u8),
+            quote: *quote,
+            fee: *fee,
+            first_tick: Tick(P1),
+            last_tick: Tick(P1),
+        };
+        chain.state.append_take(MarketId(*market), take);
+    }
+    chain.state.end_block(block, Default::default(), time);
+    let markets = [MarketId(1), MarketId(2)];
+    let day = day(&chain.state, &markets, &Default::default()).unwrap();
+    (day.trades, day.volume, day.fee)
+}
+
+/// Spec: ALGORITHMS 3 (a volume or a fee sum past 256 bits is held at 2^256 − 1, a market's and a pair's; one that fits
+/// is exact)
+#[test]
+fn a_volume_past_256_bits_is_held() {
+    let (zero, one, half) = (U256::ZERO, U256::from(1u8), U256::from(1u8) << 255);
+    let one_market = [(1, half, U256::MAX), (1, half, one), (1, one, one)];
+    assert_eq!(day_of(&one_market), (3, U256::MAX, U256::MAX));
+    let two_markets = [(1, half, one), (2, half, U256::MAX)];
+    assert_eq!(day_of(&two_markets), (2, U256::MAX, U256::MAX));
+    let exact = [(1, half, one), (2, half - one - one, zero)];
+    assert_eq!(day_of(&exact), (2, U256::MAX - one, one));
 }

@@ -128,7 +128,7 @@ fn mids_and_valuations() {
     let one = mid(&chain.state, MarketId(1)).unwrap().unwrap();
     assert_eq!(
         floor_times(U256::from(1_000u32), &one),
-        Ok(U256::from(1_000u32))
+        Ok(Some(U256::from(1_000u32)))
     );
     chain.ok(&[vec![placed(
         bob(),
@@ -138,7 +138,7 @@ fn mids_and_valuations() {
     let both = mid(&chain.state, MarketId(1)).unwrap().unwrap();
     assert_eq!(
         floor_times(U256::from(1_000u32), &both),
-        Ok(U256::from(950u32))
+        Ok(Some(U256::from(950u32)))
     );
     let broker = crate::state::types::Broker {
         clone: alice(),

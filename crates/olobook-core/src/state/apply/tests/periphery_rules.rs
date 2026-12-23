@@ -11,6 +11,7 @@ use super::periphery_logs::*;
 use super::pool::{P1, P2};
 use super::scenario_a::{factory, flip_factory};
 use crate::protocol::ids::MarketId;
+use crate::state::error::{ApplyError, InputFault};
 use crate::state::rows::AnomalyKind;
 use crate::state::types::Inflow;
 
@@ -101,7 +102,8 @@ fn a_seat_follows_its_generation() {
 
 /// Spec: EVENTS 5.4 (Initialized: its owner is the clone's), 5.3 (BrokerCreated: the registration's owner is the
 /// event's), 5.5 (a StrategyCreated whose broker is no registered clone registered nothing, no strategy and no F7
-/// address: an anomaly)
+/// address: an anomaly; the strategy's own logs are no source, so a block given one is refused as an input), 2.1 (the
+/// prologue registers no strategy of a broker that is no registered clone)
 #[test]
 fn owners_are_checked_and_unknown_brokers_kept_apart() {
     let mut chain = deployed();
@@ -132,4 +134,17 @@ fn owners_are_checked_and_unknown_brokers_kept_apart() {
         vec![AnomalyKind::RegistrationMismatch]
     );
     assert_eq!(chain.state.book().strategy(s), None);
+    // `create(broker)` logs the strategy's Initialized first: given with its creation, it is a log of no source
+    let s2 = Address::repeat_byte(0x5c);
+    let error = chain
+        .block_from(&[vec![
+            by(s2, strategy_initialized(other, own)),
+            by(flip_factory(), strategy_created(other, own, s2)),
+        ]])
+        .unwrap_err();
+    assert!(
+        matches!(error, ApplyError::Input { fault: InputFault::UnexpectedEmitter { log_index: 0, address }, .. } if address == s2),
+        "{error:?}"
+    );
+    assert_eq!(chain.state.book().strategy(s2), None);
 }

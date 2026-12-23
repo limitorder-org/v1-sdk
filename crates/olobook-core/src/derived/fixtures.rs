@@ -74,7 +74,7 @@ pub(crate) fn listed_as(market: Config) -> Chain {
         flip_factory: Some(flip_factory()),
     });
     chain.ok(&[vec![
-        global_fee_floor_set(50),
+        global_fee_floor_set(market.fee_ppm.min(50)),
         global_maker_share_set(5_000),
         listing_fee_set(0),
         market_listed(1, base_token(), quote_token(), market.word()),
@@ -100,7 +100,7 @@ pub(crate) fn set_decimals(chain: &mut Chain, token: u32, decimals: Option<u8>) 
     };
     chain
         .state
-        .set_token_metadata(TokenId(token), metadata)
+        .set_token_metadata(block, TokenId(token), metadata)
         .unwrap();
 }
 

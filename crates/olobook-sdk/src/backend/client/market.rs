@@ -1,14 +1,14 @@
 //! The backend's market data as typed reads (BACKEND_API 1.3, 2): `exchangeInfo`, `depth`, `trades`, `klines` and the
-//! tickers. A market is named by its id, which wins over a symbol (1.3); every read takes `minBlock` (1.4); a list of
-//! every market holds a proprietary one only when the caller asks (1.3).
+//! tickers. A market is named by its id alone, never beside a symbol (1.3); every read takes `minBlock` (1.4); a list
+//! of every market holds a proprietary one only when the caller asks, and is read a page at a time (1.3).
 
 use olobook_core::protocol::ids::MarketId;
 use serde_json::Value;
 
 use super::BackendSource;
 use crate::backend::types::{
-    Depth, DepthQuery, ExchangeInfo, Interval, KlineRange, Klines, Ticker24h, TickerPrice, Trades,
-    TradesQuery, Viewed,
+    Depth, DepthQuery, ExchangeInfo, Interval, KlineRange, Klines, MarketPage, Ticker24h,
+    TickerPrice, Tickers, Trades, TradesQuery, Viewed,
 };
 use crate::error::BackendError;
 use crate::wire::WireError;
@@ -23,6 +23,13 @@ fn proprietary(include: bool) -> (&'static str, String) {
     ("includeProprietary", include.to_string())
 }
 
+/// The parameters of a read that lists the markets (1.3): `includeProprietary`, and the page's.
+fn listed(include_proprietary: bool, page: MarketPage) -> Vec<(&'static str, String)> {
+    let mut q = vec![proprietary(include_proprietary)];
+    q.extend(page.parameters());
+    q
+}
+
 impl BackendSource {
     /// A read of `rest` whose body `read` reads.
     async fn typed<T>(
@@ -35,14 +42,15 @@ impl BackendSource {
         Ok(read(&self.get(rest, query, min_block).await?)?)
     }
 
-    /// `GET exchangeInfo` (BACKEND_API 1.3): the book's listing settings and every market the backend serves, in
-    /// market id order, proprietary ones only with `include_proprietary`.
+    /// `GET exchangeInfo` (BACKEND_API 1.3): the book's listing settings and a page of the markets the backend serves,
+    /// in market id order, proprietary ones only with `include_proprietary`.
     pub async fn exchange_info(
         &self,
         include_proprietary: bool,
+        page: MarketPage,
         min_block: Option<u64>,
     ) -> Result<Viewed<ExchangeInfo>, BackendError> {
-        let q = [proprietary(include_proprietary)];
+        let q = listed(include_proprietary, page);
         self.typed("exchangeInfo", &q, min_block, |v| {
             Viewed::read(v, ExchangeInfo::read)
         })
@@ -50,8 +58,7 @@ impl BackendSource {
     }
 
     /// `GET depth` of a market (BACKEND_API 2): the levels `query` names, and the JIT levels beside them, each level with
-    /// its orders when `query` asks. `merged` and `crossing` are always sent, `limit` and `version` when given, and
-    /// `orders` when asked, so that a backend that predates it never meets it.
+    /// its orders when `query` asks.
     pub async fn depth(
         &self,
         market: MarketId,
@@ -63,9 +70,7 @@ impl BackendSource {
         q.push(("merged", query.merged.to_string()));
         q.push(("crossing", query.crossing.to_string()));
         q.extend(query.version.map(|v| ("version", v.0.to_string())));
-        if query.orders {
-            q.push(("orders", "true".to_owned()));
-        }
+        q.push(("orders", query.orders.to_string()));
         self.typed("depth", &q, min_block, |v| Viewed::read(v, Depth::read))
             .await
     }
@@ -116,13 +121,15 @@ impl BackendSource {
         .await
     }
 
-    /// `GET ticker/24hr` of every market (BACKEND_API 2), proprietary ones only with `include_proprietary`.
+    /// `GET ticker/24hr` of every market (BACKEND_API 2), a page at a time as [`Self::exchange_info`]'s markets,
+    /// proprietary ones only with `include_proprietary`.
     pub async fn tickers_24hr(
         &self,
         include_proprietary: bool,
+        page: MarketPage,
         min_block: Option<u64>,
-    ) -> Result<Viewed<Vec<Ticker24h>>, BackendError> {
-        let q = [proprietary(include_proprietary)];
+    ) -> Result<Viewed<Tickers<Ticker24h>>, BackendError> {
+        let q = listed(include_proprietary, page);
         self.typed("ticker/24hr", &q, min_block, |v| {
             Viewed::read(v, Ticker24h::read_all)
         })
@@ -141,13 +148,15 @@ impl BackendSource {
         .await
     }
 
-    /// `GET ticker/price` of every market (BACKEND_API 2), proprietary ones only with `include_proprietary`.
+    /// `GET ticker/price` of every market (BACKEND_API 2), a page at a time as [`Self::exchange_info`]'s markets,
+    /// proprietary ones only with `include_proprietary`.
     pub async fn ticker_prices(
         &self,
         include_proprietary: bool,
+        page: MarketPage,
         min_block: Option<u64>,
-    ) -> Result<Viewed<Vec<TickerPrice>>, BackendError> {
-        let q = [proprietary(include_proprietary)];
+    ) -> Result<Viewed<Tickers<TickerPrice>>, BackendError> {
+        let q = listed(include_proprietary, page);
         self.typed("ticker/price", &q, min_block, |v| {
             Viewed::read(v, TickerPrice::read_all)
         })

@@ -55,7 +55,7 @@ pub enum ServiceStatus {
     Paused,
     /// `resyncing`: the deployment's rows are being rebuilt (SYNC.md 7.4).
     Resyncing,
-    /// A value this version does not know, as sent (IS API 1.8: clients accept unknown values).
+    /// A value this version does not know, as sent (IS API 1.8: unknown fields and values are skipped, never refused).
     Other(String),
 }
 
@@ -88,7 +88,7 @@ pub struct ChainInfo {
     /// The flip strategy factory.
     pub flip_factory: Option<Address>,
     /// Its status.
-    pub status: String,
+    pub status: ServiceStatus,
     /// The block its book starts at (IS API 2.1 `startBlock`).
     pub start_block: u64,
     /// The block the service has synced.
@@ -125,7 +125,7 @@ impl Info {
                     router: wire::address_or_null(sources, "router")?,
                     broker_factory: wire::address_or_null(sources, "brokerFactory")?,
                     flip_factory: wire::address_or_null(sources, "flipFactory")?,
-                    status: wire::text(c, "status")?.to_owned(),
+                    status: ServiceStatus::read(wire::text(c, "status")?),
                     start_block: wire::number(c, "startBlock")?,
                     synced_block: wire::number(c, "syncedBlock")?,
                     finalized_block: wire::number(c, "finalizedBlock")?,
@@ -141,21 +141,22 @@ impl Info {
     }
 }
 
-/// A token a block registers, with the metadata the writer read (IS API 4.3).
+/// A token whose record a block changed: one it registers, or one whose metadata became known since (IS API 4.3,
+/// SYNC.md 5.3). It is taken by its id, whichever block registered it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TokenMessage {
     /// Its registry id.
     pub token_id: u32,
     /// Its address.
     pub address: Address,
-    /// Its symbol.
+    /// Its symbol; none while it is not read, or when the token gives none that decodes.
     pub symbol: Option<String>,
-    /// Its name.
+    /// Its name, as its symbol.
     pub name: Option<String>,
-    /// Its decimals.
+    /// Its decimals, as its symbol.
     pub decimals: Option<u8>,
-    /// The block the metadata was read at.
-    pub metadata_block: u64,
+    /// The block the metadata was read at; none while it is not read, and the token is sent again once it is.
+    pub metadata_block: Option<u64>,
 }
 
 /// A `BlockMessage` (IS API 4.3).
@@ -175,7 +176,7 @@ pub struct BlockMessage {
     pub logs: Vec<RawLog>,
     /// The transaction senders the writer read.
     pub senders: BTreeMap<B256, Address>,
-    /// The tokens it registers.
+    /// The tokens whose record it changed: those it registers, and those whose metadata became known since.
     pub tokens: Vec<TokenMessage>,
     /// The book hash after it.
     pub book_hash: U256,
@@ -233,7 +234,7 @@ fn token(v: &Value) -> Result<TokenMessage, WireError> {
         symbol: wire::text_or_null(v, "symbol")?,
         name: wire::text_or_null(v, "name")?,
         decimals,
-        metadata_block: wire::number(v, "metadataBlock")?,
+        metadata_block: wire::number_or_null(v, "metadataBlock")?,
     })
 }
 
@@ -315,7 +316,7 @@ pub enum StreamMessage {
         /// The deployment's status.
         status: ServiceStatus,
     },
-    /// A type this version does not know (IS API 1.8: clients accept unknown values).
+    /// A type this version does not know, skipped (IS API 1.8: unknown fields and values are skipped).
     Unknown,
 }
 
@@ -350,8 +351,6 @@ impl StreamMessage {
 pub struct EventsPage {
     /// The response's meta.
     pub meta: Meta,
-    /// A rollback before the blocks.
-    pub rollback: Option<(u64, B256)>,
     /// The blocks, in order.
     pub blocks: Vec<BlockMessage>,
     /// The last block's number when more follow.
@@ -361,18 +360,8 @@ pub struct EventsPage {
 impl EventsPage {
     /// The body of `/events`.
     pub fn read(v: &Value) -> Result<Self, WireError> {
-        let rollback = wire::field(v, "rollback")?;
-        let rollback = if rollback.is_null() {
-            None
-        } else {
-            Some((
-                wire::number(rollback, "toBlock")?,
-                wire::hash(rollback, "toHash")?,
-            ))
-        };
         Ok(Self {
             meta: Meta::read(wire::field(v, "meta")?)?,
-            rollback,
             blocks: wire::list(v, "blocks")?
                 .iter()
                 .map(BlockMessage::read)

@@ -111,7 +111,9 @@ fn intent(chain_id: u64, from: Address) -> Intent {
         release: None,
         approval: ApprovalMode::Exact,
         native_in: false,
-        unwrap_out: false,
+        native_out: false,
+        recipient: None,
+        max_flips: None,
     }
 }
 
@@ -700,4 +702,30 @@ fn approve(kind: TxKind, intent: &Intent, amount: u64) -> UnsignedTx {
         data: encode_call(&call).unwrap(),
         ..unsigned(kind, intent)
     }
+}
+
+/// Spec: TRANSACTIONS 3, "Flips" (the most gas one transaction may use: 16,777,216 on Ethereum, Base and BSC,
+/// 32,000,000 on Robinhood Chain); the module's limit, 20% over the estimate: held to the chain's most, never under the
+/// estimate, and without a most on a chain the document names none for
+#[test]
+fn a_gas_limit_stays_within_what_the_chain_takes() {
+    for (chain_id, most) in [
+        (1, 16_777_216),
+        (8_453, 16_777_216),
+        (56, 16_777_216),
+        (4_663, 32_000_000),
+    ] {
+        assert_eq!(gas_limit(chain_id, 100_000), 120_000, "{chain_id}");
+        assert_eq!(gas_limit(chain_id, most), most, "{chain_id}");
+        assert_eq!(gas_limit(chain_id, most - 1), most, "{chain_id}");
+        // An estimate past the most: the node's own to refuse, not cut to a call that runs out of gas.
+        assert_eq!(gas_limit(chain_id, most + 7), most + 7, "{chain_id}");
+    }
+    // 20% over: one under the most, the most itself, and 8 past it, which Robinhood Chain still takes.
+    assert_eq!(gas_limit(1, 13_981_013), 16_777_215);
+    assert_eq!(gas_limit(1, 13_981_014), 16_777_216);
+    assert_eq!(gas_limit(1, 13_981_020), 16_777_216);
+    assert_eq!(gas_limit(4_663, 13_981_020), 16_777_224);
+    assert_eq!(gas_limit(31_337, 30_000_000), 36_000_000);
+    assert_eq!(gas_limit(31_337, u64::MAX), u64::MAX);
 }

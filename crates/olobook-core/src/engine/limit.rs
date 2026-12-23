@@ -15,10 +15,11 @@ use crate::engine::book::{SideFilter, side};
 use crate::engine::error::{EngineError, TakeRefusal};
 use crate::engine::overlay::Overlay;
 use crate::engine::positions::{DEFAULT_PROBES, PLACE_PROBES, Picker, Placement, REST_PROBES};
-use crate::engine::quote::{Fixed, TakeQuote, TakeRequest, quote};
+use crate::engine::quote::{TakeQuote, TakeRequest, quote};
 use crate::engine::walk::{RestOutcome, TakeOutcome, take_then_rest};
 use crate::protocol::grid::{Stored, is_maker_tick, meets_min_quote};
 use crate::protocol::ids::{MarketId, Tick};
+use crate::protocol::intent::Fixed;
 use crate::protocol::params::{PlaceParams, RestParams};
 use crate::protocol::take_list::TakeList;
 

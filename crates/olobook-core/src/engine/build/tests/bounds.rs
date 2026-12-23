@@ -16,7 +16,12 @@ use crate::protocol::verify::{
 /// The SDK's own facts of market 1 on `chain` (TRANSACTIONS 5, "Facts read on the chain"): K, the tokens' addresses,
 /// the current tag as `configOf` gives it, the market's current version's, the clone of `owner()` when the intent goes
 /// through one.
-fn facts(chain: &Chain, intent: &Intent, order_side: Option<bool>, live_mask: Option<u8>) -> Facts {
+pub(super) fn facts(
+    chain: &Chain,
+    intent: &Intent,
+    order_side: Option<bool>,
+    live_mask: Option<u8>,
+) -> Facts {
     let book_state = chain.state.book();
     let address = |id| book_state.token(TokenId(id)).unwrap().address;
     let market = book_state.market(MarketId(1)).unwrap();
@@ -355,9 +360,48 @@ fn a_place_holds_its_escrow_as_max_in() {
     }
 }
 
-/// Spec: TRANSACTIONS 1 (an amend requires maxIn: without it a preview; it reads no limitTick, its `tick` being its
+/// Spec: TRANSACTIONS 1 (a LIMIT_MAKER never takes and is refused with a `version`, `-1100` naming it, by the builder
+/// and by the checks before signing; a LIMIT GTC that does not cross leaves the one it is given unread: the same
+/// call); BACKEND_API 3.6 (so, whether or not it crosses, which only the view tells)
+#[test]
+fn a_version_is_refused_on_a_limit_maker_and_unread_by_a_limit_that_rests() {
+    let chain = worked();
+    let view = Overlay::new(&chain.state);
+    let at = |version| ConfirmedBounds {
+        limit_tick: Some(Tick(ASK - 1)),
+        version,
+        ..ConfirmedBounds::default()
+    };
+    let (none, one) = (at(None), at(Some(VersionNo(1))));
+    let maker = intent(
+        buy_quantity(1_000_000, OrderType::LimitMaker, None),
+        Funding::Wallet,
+    );
+    let place = build(&view, &maker, &none, &ctx()).unwrap();
+    assert_eq!(checked(verify(&chain, &maker, &none, &place)), Ok(()));
+    let illegal = Illegal {
+        parameter: "version",
+    };
+    assert_eq!(
+        built(build(&view, &maker, &one, &ctx())),
+        Err(BuildError::Illegal(illegal))
+    );
+    assert_eq!(
+        checked(verify(&chain, &maker, &one, &place)),
+        Err(Refusal::Illegal(illegal))
+    );
+    let gtc = intent(
+        buy_quantity(1_000_000, OrderType::Limit, Some(TimeInForce::Gtc)),
+        Funding::Wallet,
+    );
+    let rests = build(&view, &gtc, &one, &ctx()).unwrap();
+    assert_eq!(rests, build(&view, &gtc, &none, &ctx()).unwrap());
+    assert_eq!(checked(verify(&chain, &gtc, &one, &rests)), Ok(()));
+}
+
+/// Spec: TRANSACTIONS 1 (an amend requires maxIn: without it a refusal; it reads no limitTick, its `tick` being its
 /// price), 2 (its maxIn the whole new escrow: an ask's stored base, 1,200,000), 5 (check 6: a bound the request
-/// requires that the user did not confirm); BACKEND_API 1.5 (a build without a required bound answers a preview)
+/// requires that the user did not confirm); BACKEND_API 1.5 (a build without a required bound is refused)
 #[test]
 fn an_amend_requires_max_in() {
     let mut chain = worked();
@@ -391,7 +435,7 @@ fn an_amend_requires_max_in() {
             checked(verify_with(&chain, &i, &none, &loose, side, None))
         ),
         (
-            Err(BuildError::Preview {
+            Err(BuildError::MissingBounds {
                 missing: vec!["maxIn"]
             }),
             Err(Refusal::Unconfirmed { bound: "maxIn" })
@@ -481,8 +525,9 @@ fn a_claim_with_nothing_to_claim_is_refused() {
 }
 
 /// Spec: TRANSACTIONS 3 ("A batch claim names its slot": the book claims a slot's every filled sub-order, so a claim
-/// names the slot and its version; one by a sub-order's index refused, `-1100` `index`, API.md 1.5; a slot is no
-/// order to cancel); TRANSACTIONS 2 (a batch claim is manageBatchSubs's)
+/// names the slot and its version; one by a sub-order's index refused); BACKEND_API 1.5 (an order of a kind the request
+/// does not take, a sub-order for a claim or a slot for an amend or a cancel: `-1100`, `order.kind`); TRANSACTIONS 2 (a
+/// batch claim is manageBatchSubs's)
 #[test]
 fn a_batch_claim_names_its_slot() {
     let mut chain = worked();
@@ -530,14 +575,29 @@ fn a_batch_claim_names_its_slot() {
         };
         assert_eq!(
             build(&Overlay::new(&chain.state), &claim(one), &none, &ctx()).map(|_| ()),
-            Err(BuildError::Illegal(Illegal { parameter: "index" }))
+            Err(BuildError::Illegal(Illegal {
+                parameter: "order.kind"
+            }))
         );
     }
     let cancel = intent(Action::Cancel { order: slot }, Funding::Wallet);
-    assert_eq!(
-        build(&Overlay::new(&chain.state), &cancel, &none, &ctx()).map(|_| ()),
-        Err(BuildError::Illegal(Illegal { parameter: "kind" }))
-    );
+    let amend = Action::Amend {
+        order: slot,
+        new_tick: Tick(ASK + 9),
+        new_quantity: u(1_000_000),
+    };
+    let escrow = ConfirmedBounds {
+        max_in: Some(u(1_000_000)),
+        ..ConfirmedBounds::default()
+    };
+    for (i, bounds) in [(cancel, none), (intent(amend, Funding::Wallet), escrow)] {
+        assert_eq!(
+            build(&Overlay::new(&chain.state), &i, &bounds, &ctx()).map(|_| ()),
+            Err(BuildError::Illegal(Illegal {
+                parameter: "order.kind"
+            }))
+        );
+    }
 }
 
 /// Spec: TRANSACTIONS 2 ("Through a Broker clone", "Payouts": only a cancel or a claim settles by the release asked;

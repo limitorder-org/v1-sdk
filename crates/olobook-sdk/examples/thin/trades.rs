@@ -4,7 +4,7 @@
 //! cargo run -p olobook-sdk --example thin_trades
 //! ```
 //!
-//! Environment: `OLO_API` (default `https://api.limitorder.org`), `OLO_CHAIN` (1, 4663 or 8453; default 1),
+//! Environment: `OLO_API` (default `https://api.limitorder.org`), `OLO_CHAIN` (1, 56, 4663 or 8453; default 1),
 //! `OLO_MARKET` (a market id; default 1), `OLO_INTERVAL` (`1m`, `5m`, `15m`, `1h`, `4h` or `1d`; default `1h`).
 
 #![expect(clippy::print_stdout, reason = "an example prints what it reads")]
@@ -59,13 +59,13 @@ pub(crate) async fn run(
     for t in &trades.trades {
         // The order filled was a bid: the taker sold.
         let side = if t.is_buyer_maker { "sell" } else { "buy" };
-        let taker = t.taker.map_or_else(|| "-".to_owned(), |a| a.to_string());
         println!(
-            "  {} {side:<4} {} base wei at {} (tick {}) by {taker}",
+            "  {} {side:<4} {} base wei at {} (tick {}) by {}",
             t.id,
             t.base,
             shown(t.price.as_deref()),
-            t.tick
+            t.tick,
+            t.taker_owner
         );
     }
     let latest = KlineRange {

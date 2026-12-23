@@ -3,7 +3,7 @@
 //! built, then checked against the bounds the user confirmed on facts the SDK reads from its own node. Only with
 //! `--send` is anything signed: the order is then placed, its approval first if the wallet needs one, and cancelled
 //! at once, its funds back in the wallet. Each build after a transaction landed is made from a view at or above that
-//! transaction's block (`Client::prepare_at`; BACKEND_API 1.4, 4.1), so the cancel's build sees the order it names.
+//! transaction's block (`Client::prepare`; BACKEND_API 1.4, 4.1), so the cancel's build sees the order it names.
 
 use std::time::Duration;
 
@@ -152,7 +152,7 @@ async fn land<S: Signer>(
             source.wait_for_block(after, POLL).await?;
         }
         let txs = match client
-            .prepare_at(&confirmation.intent, &confirmation.bounds, after)
+            .prepare(&confirmation.intent, &confirmation.bounds, Some(after))
             .await
         {
             Ok(txs) => txs,
@@ -181,6 +181,8 @@ async fn land<S: Signer>(
                         .await?;
                 return Ok((result, receipt.block_number));
             }
+            // What a later version of the SDK tells apart.
+            _ => return Err("sent, but not as this example knows it".into()),
         }
     }
     Err("no build".into())
@@ -195,7 +197,8 @@ async fn wait(rpc: &Rpc, tx: &PendingTx) -> Result<Receipt, Error> {
                 return Err(format!("{} failed in block {}", tx.hash, receipt.block_number).into());
             }
             Status::Dropped => return Err(format!("{} was dropped", tx.hash).into()),
-            Status::Pending => tokio::time::sleep(POLL).await,
+            // Pending, or a state a later version of the SDK tells apart.
+            _ => tokio::time::sleep(POLL).await,
         }
     }
     Err(format!("{} is still pending", tx.hash).into())

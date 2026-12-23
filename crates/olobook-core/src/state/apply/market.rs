@@ -8,9 +8,7 @@ use crate::protocol::events::{MarketConfigSet, MarketListed, PoolWarmed, Proprie
 use crate::protocol::ids::{MarketId, TokenId, VersionNo};
 use crate::state::apply::context::{LogAt, TxState};
 use crate::state::apply::records::add;
-use crate::state::deployment::{
-    DeploymentState, Markets, Settings, Tokens, VersionKey, Versions, WarmRanges,
-};
+use crate::state::deployment::{DeploymentState, Markets, Settings, Tokens, VersionKey, Versions};
 use crate::state::error::{ApplyError, Check};
 use crate::state::types::{
     BookSettings, Market, PairTerms, Token, Version, VersionCause, WarmRange,
@@ -344,9 +342,6 @@ pub(crate) fn pool_warmed(
             version: event.version,
         }));
     }
-    let mut ranges = state.book().warm_ranges(key).to_vec();
-    ranges.extend(warm_ranges(event.from.0, event.n, at.ordinal));
-    state
-        .set::<WarmRanges>(key, Some(ranges))
-        .map_err(|e| at.invariant(e))
+    state.append_warm(key, &warm_ranges(event.from.0, event.n, at.ordinal));
+    Ok(())
 }

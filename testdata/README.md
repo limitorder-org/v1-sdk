@@ -49,6 +49,8 @@ testdata/
   vectors/solidity-f223b4e.jsonl  values the core contracts' own libraries and encoders computed (Vectors below)
   engine/ts-a89514f.jsonl         the oracle's takes on devnet-full's last state (Engine vectors below)
   engine/ts-a89514f.json          how they were made: oracle commit, the stream's sha256, the options, the script
+  engine/app-takes.txt            takes with gas counted, as OloBook's app picks them and as the rule does (App takes
+                                  below)
 ```
 
 ## Formats
@@ -230,11 +232,42 @@ quote: the amount, FOK's maxLeft, the mode, the list, the base and quote amounts
 whether it is complete, or the refusal. The options are those the engine's defaults match: the honest book (crossed
 orders left out), absorbers and backups as `AbsorberPolicy::default()` and `BackupPolicy::default()` bound them, no
 selection by gas, no slippage, no snap amounts, the version named. `olobook-conformance` (`tests/engine_vectors.rs`)
-quotes each case with the engine and requires every field to be the oracle's.
+quotes each case with the engine by price alone and requires every field to be the oracle's, but for the order of the
+list: TRANSACTIONS 3 names the orders picked best price first, where the oracle lists pool orders before batch groups,
+so the test compares the orders each list names, with their ticks.
 
-The vectors do not exercise what the documents set otherwise than the oracle: BACKEND_API 3.4 picks the version whose
-walk fills most of the request (the higher on a tie), where the oracle ranks by price, so each case names its
-version; and no case selects by gas, which no document describes.
+The vectors do not exercise what else the documents set otherwise than the oracle: BACKEND_API 3.4 compares versions
+by what their takes give net of gas, where the oracle ranks by price, so each case names its version; and no case counts
+gas.
+
+## App takes
+
+`engine/app-takes.txt` holds takes picked with the gas of each order counted (TRANSACTIONS 3, "Picking orders") by two
+implementations that are not the core's: the functions of OloBook's app, whose behaviour the rule follows, and the rule
+written a second time, in TypeScript, from the document. Neither is part of this repository. The books are a snapshot of
+2026-12-21 of every live book with a gas price in its quote token (Ethereum and Robinhood Chain), and made-up ones of
+what a live book has little of: dust at the best prices, many small flips, more flips than a take may carry with little
+that rests behind them, a last order filled in part, batch slots, orders far from the best price, flips at very low
+prices, and orders in units of 1.5 to 150 USD, 1.5% to 150% behind small ones, which say what is dust or do not. Each
+book is asked for 10 to 20,000 USD, at the gas price it was read with, at a hundred times that and, when it has flips on
+offer, with no gas price: 1,575 takes. Both implementations count the gas of TRANSACTIONS 3, "What an order adds", for a
+call, a pool order, a slot, its orders and a flip. One line each, fields by spaces:
+
+| Line                                                        | Holds                                                                                               |
+| ----------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
+| `book <name> <side> <feePpm>`                               | a side of one version, `sell` or `buy` the taker's                                                  |
+| `order <kind> <tick> <q> <units> <slot> <index>`            | its orders, best price first, by index from 0: `pool`, `batch` or `flip`, what a pending flip adds   |
+| `gas <num> <den>`                                           | what a unit of gas costs, quote wei, or `gas none`: the price of the takes below it                 |
+| `take <kind> <amount>`                                      | a request: `baseIn` and `baseOut` base wei, `quoteIn` a budget                                      |
+| `app <base> <quote> <gas> <order>=<base>,…`                 | what the app's functions make of it, with their limit of 24 flips; `quote` with the fee             |
+| `rule <base> <quote> <gas> <by> <order>=<base>,…`           | what the rule makes of it, and whether the pick with `gas` counted or the one by `price` stands      |
+
+A bid that a flip adds is sized at what whole quote wei pay for, as the proceeds of a pair's sold leg are.
+
+`olobook-core`'s tests (`engine/quote/tests/app.rs`) build each book through the reducer and require the engine's own
+take to be the rule's to the wei, and say what each difference from the app's is for. One is for the limit on flips:
+when more wait than a take may carry, the app keeps the first ones by price and the rule those that give the most for
+what the others leave of the request. A take that fills more is the better only when it gives more.
 
 ## The oracle
 

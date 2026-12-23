@@ -22,7 +22,9 @@ fn confirmation() -> Confirmation {
         release: None,
         approval: ApprovalMode::Exact,
         native_in: false,
-        unwrap_out: false,
+        native_out: false,
+        recipient: None,
+        max_flips: None,
     };
     Confirmation::new(intent, ConfirmedBounds::default())
 }

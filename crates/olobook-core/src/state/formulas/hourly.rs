@@ -2,12 +2,13 @@
 //! value of the owner's live book orders with something open, `Σ quoteDown(open, tick)`, and of the JIT orders of its
 //! flip-pending legs (7.3), `Σ quoteDown(n − o, t)` at the tick `t` of each leg's other leg, where a router's take
 //! finds them. Other filled, unclaimed amounts do not count. 7.3's "now" is the time the value is for: the hour `H` of
-//! an hourly value, whatever blocks without logs were applied before it, or the time of a read.
+//! an hourly value, whatever blocks without logs were applied before it, or the time of a read. A value past 256 bits is
+//! held at `2^256 − 1` (EVENTS.md 1.5).
 
 use alloy_primitives::{Address, U256};
 use std::collections::BTreeMap;
 
-use crate::protocol::error::ArithmeticError;
+use crate::protocol::amount::held_add;
 use crate::protocol::grid::quote_down;
 use crate::protocol::ids::{MarketId, Tick};
 use crate::state::deployment::{DeploymentState, OrderKey};
@@ -42,33 +43,25 @@ pub(crate) fn owner_values(
     for order in state.owned(owner) {
         // The book order: what it has open, at its tick.
         if let Some((tick, open)) = open_order(state, *order) {
-            add(&mut out, order.market(), quote_down(open, tick)?)?;
+            add(&mut out, order.market(), quote_down(open, tick)?);
         }
         // A flip-pending leg's JIT order: `n − o` at the other leg's tick. The other leg's own `o` is a book order
         // above, so the two never count the same amount.
         if let OrderKey::Pool(key) = order
             && let Some(jit) = flip_pending(state, *key, now)?
         {
-            add(&mut out, order.market(), quote_down(jit.size(), jit.tick)?)?;
+            add(&mut out, order.market(), quote_down(jit.size(), jit.tick)?);
         }
     }
     Ok(out)
 }
 
 /// Adds a nonzero `value` to the market's sum.
-fn add(
-    out: &mut BTreeMap<MarketId, U256>,
-    market: MarketId,
-    value: U256,
-) -> Result<(), ArithmeticError> {
-    if value.is_zero() {
-        return Ok(());
+fn add(out: &mut BTreeMap<MarketId, U256>, market: MarketId, value: U256) {
+    if !value.is_zero() {
+        let sum = out.entry(market).or_default();
+        *sum = held_add(*sum, value);
     }
-    let sum = out.entry(market).or_default();
-    *sum = sum.checked_add(value).ok_or(ArithmeticError {
-        op: "an hourly value",
-    })?;
-    Ok(())
 }
 
 /// Every owner's nonzero value per market for the hour `hour`, from the state as it stands (ALGORITHMS.md 9.2: rows of
