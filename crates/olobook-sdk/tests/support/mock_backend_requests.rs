@@ -17,7 +17,7 @@ const READS: [(&str, &[&str]); 16] = [
     (
         "depth",
         &[
-            "symbol", "marketId", "limit", "merged", "version", "orders", "crossing",
+            "symbol", "marketId", "limit", "version", "orders", "crossing",
         ],
     ),
     (

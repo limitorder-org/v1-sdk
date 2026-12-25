@@ -67,7 +67,7 @@ impl BackendSource {
     ) -> Result<Viewed<Depth>, BackendError> {
         let mut q = vec![market_id(market)];
         q.extend(query.limit.map(|l| ("limit", l.to_string())));
-        q.push(("merged", query.merged.to_string()));
+        q.extend(query.merged.then(|| ("merged", "true".to_owned())));
         q.push(("crossing", query.crossing.to_string()));
         q.extend(query.version.map(|v| ("version", v.0.to_string())));
         q.push(("orders", query.orders.to_string()));

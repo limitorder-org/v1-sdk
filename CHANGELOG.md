@@ -5,6 +5,16 @@ What each release of this repository changes for a caller, newest first. Each re
 (`olobook_core::REDUCER_VERSION`) or a change a caller's code must follow is a new minor version, and anything else a
 new patch version.
 
+## v0.8.1
+
+No code of a caller changes.
+
+- `BackendSource::depth` works against the hosted API again. 0.8.0 and older send the parameter `merged` with every
+  query, which the hosted API refuses from its version 0.14.0 on (`-1100`), so that the call always fails there.
+  `DepthQuery::merged` stays: `false`, its default, is no longer sent.
+- The hosted API no longer joins the markets of a pair into one book, so `merged: true` is sent as before and answered
+  with that refusal. For a pair's book, read each of its markets and join them by the price after each market's fee.
+
 ## v0.8.0
 
 ### Migrating from v0.7

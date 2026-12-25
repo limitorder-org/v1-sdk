@@ -94,12 +94,14 @@ impl Depth {
 pub struct DepthQuery {
     /// `limit`, levels a side: 5 to 1,000; none is the backend's 100.
     pub limit: Option<u32>,
-    /// `merged`: the pair's markets merged into one book.
+    /// `merged`: the pair's markets merged into one book. The hosted API no longer joins markets and refuses the
+    /// parameter, so `true` gets that refusal (`-1100`); leave it `false`, which is not sent. For a pair's book, read
+    /// each of its markets and join them by the price after each one's fee.
     pub merged: bool,
     /// `crossing`: crossing orders included (IS STATE 5).
     pub crossing: bool,
     /// `version`: the levels a take of that version of the market can reach (3.4), its JIT levels empty when it is not
-    /// the current one; not with `merged`, which the backend refuses, as a version the market does not have (`-1100`).
+    /// the current one. A version the market does not have is refused (`-1100`).
     pub version: Option<VersionNo>,
     /// `orders`: each level with its orders ("A level's orders"), a side's levels ending before the first whose orders
     /// would pass 5,000.

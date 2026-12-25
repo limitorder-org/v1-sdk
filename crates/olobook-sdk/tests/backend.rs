@@ -55,7 +55,7 @@ async fn info_is_read_outside_the_chains_path() {
 }
 
 /// Spec: BACKEND_API 1.3 (`exchangeInfo`: `{ view, listing, markets, next }`; `includeProprietary`, false unless the
-/// request says), 1.4 (`minBlock` on any request), 2 (`depth`: market, `limit`, `merged`, `crossing`, `version`; its
+/// request says), 1.4 (`minBlock` on any request), 2 (`depth`: market, `limit`, `crossing`, `version`; its
 /// answer's `jitBids` and `jitAsks`, levels as `bids`', without their orders unless asked)
 #[tokio::test]
 async fn markets_and_depth_send_their_parameters() {
@@ -77,15 +77,14 @@ async fn markets_and_depth_send_their_parameters() {
     );
     let listing = info.value.listing.unwrap();
     assert_eq!((listing.fee_floor_ppm, listing.maker_bps), (100, 5_000));
-    let merged = DepthQuery {
+    let five = DepthQuery {
         limit: Some(5),
-        merged: true,
         ..DepthQuery::default()
     };
-    let depth = api.depth(MarketId(1), merged, None).await.unwrap();
+    let depth = api.depth(MarketId(1), five, None).await.unwrap();
     assert_eq!(
         last(&backend),
-        "depth?marketId=1&limit=5&merged=true&crossing=false&orders=false"
+        "depth?marketId=1&limit=5&crossing=false&orders=false"
     );
     assert_eq!(depth.value.bids[0].tick, Tick(26_249_990));
     assert_eq!(
@@ -109,8 +108,35 @@ async fn markets_and_depth_send_their_parameters() {
     api.depth(MarketId(1), crossing, None).await.unwrap();
     assert_eq!(
         last(&backend),
-        "depth?marketId=1&merged=false&crossing=true&version=1&orders=false"
+        "depth?marketId=1&crossing=true&version=1&orders=false"
     );
+}
+
+/// Spec: BACKEND_API 1.5 (`400 -1100` names the parameter in `details.param`), 2 (`depth` has no `merged`): asked for,
+/// it is sent, and the API's refusal is the caller's
+#[tokio::test]
+async fn a_merged_depth_is_sent_and_refused() {
+    let (backend, api) = backend().await;
+    let merged = DepthQuery {
+        merged: true,
+        ..DepthQuery::default()
+    };
+    let refused = api.depth(MarketId(1), merged, None).await.unwrap_err();
+    assert_eq!(
+        last(&backend),
+        "depth?marketId=1&merged=true&crossing=false&orders=false"
+    );
+    let BackendError::Api {
+        status,
+        code,
+        details,
+        ..
+    } = refused
+    else {
+        panic!("{refused:?}")
+    };
+    assert_eq!((status, code), (400, -1100));
+    assert_eq!(details.unwrap()["param"], "merged");
 }
 
 /// Spec: BACKEND_API 2 (`depth`'s `orders`; "A level's orders": each level `[price, tick, baseAmount, orders]`, their
@@ -126,7 +152,7 @@ async fn depth_with_orders_reads_each_levels_orders() {
     let depth = api.depth(MarketId(1), query, None).await.unwrap().value;
     assert_eq!(
         last(&backend),
-        "depth?marketId=1&merged=false&crossing=false&orders=true"
+        "depth?marketId=1&crossing=false&orders=true"
     );
     let ask = &depth.asks[0];
     let orders = ask.orders.as_ref().unwrap();

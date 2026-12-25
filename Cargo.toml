@@ -5,7 +5,7 @@ resolver = "3"
 members = ["crates/olobook-conformance", "crates/olobook-core", "crates/olobook-sdk"]
 
 [workspace.package]
-version = "0.8.0"
+version = "0.8.1"
 edition = "2024"
 # The oldest Rust a caller can build the library crates with, with or without the `alloy` feature: the version alloy
 # 2.8.0 declares for it, which cargo enforces on a caller (the code itself builds on older compilers, down to 1.90,
